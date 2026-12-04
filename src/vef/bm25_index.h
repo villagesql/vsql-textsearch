@@ -185,6 +185,12 @@ void end(Index::Cursor *cursor);
 bool standalone_score(std::string_view doc, std::string_view query,
                       double *score, std::string *error);
 
+// The score an open bm25 scan with this query text returned for the row with
+// this primary key (an integer key of at most 8 bytes). False, with *error
+// set, when no open scan returned it, or scans of two indexes did.
+bool score_by_pk(int64_t pk, std::string_view query, double *score,
+                 std::string *error);
+
 // Maintenance of loaded indexes, by id: "tablespace:root page", the
 // tablespace being INFORMATION_SCHEMA.INNODB_TABLES.SPACE of the table.
 // Each returns false and sets *error on failure.

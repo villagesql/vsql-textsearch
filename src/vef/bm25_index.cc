@@ -27,6 +27,7 @@
 #include <new>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -90,22 +91,56 @@ std::string encode_ref(IndexScanKey::KeyPartRef ref) {
 }
 
 bool decode_ref(std::string_view key, IndexScanKey::KeyPartRef *ref) {
-  if (key.size() != 8) return false;
+  if (key.size() < 8) return false;
   IndexScanKey::KeyPartRef r = 0;
-  for (char c : key) r = (r << 8) | static_cast<uint8_t>(c);
+  for (char c : key.substr(0, 8)) r = (r << 8) | static_cast<uint8_t>(c);
   *ref = r;
   return true;
 }
 
-// The document key of a key value: its column reference.
-bool key_ref_of(const Index &index, const KeyPartData &key, std::string *out,
-                char *err, uint32_t err_len) {
+// The document key of an entry: its column reference, then each primary key
+// column as a 2-byte big-endian length and its bytes as InnoDB stores them.
+bool key_ref_of(const Index &index, const KeyPartData &key,
+                const KeyPartData *pkey_columns, std::string *out, char *err,
+                uint32_t err_len) {
   IndexScanKey::KeyPartRef ref = 0;
   if (index.get_key_ref(0, key, &ref)) {
     return fail(err, err_len, "no column reference: %s", index.get_error());
   }
   *out = encode_ref(ref);
+  const uint32_t n = index.get_primary_num_key_cols();
+  if (n > 0 && pkey_columns == nullptr) {
+    return fail(err, err_len, "no primary key for the entry");
+  }
+  for (uint32_t i = 0; i < n; i++) {
+    const uint32_t len = pkey_columns[i].length;
+    if (len > 0xFFFF) return fail(err, err_len, "primary key column too long");
+    out->push_back(static_cast<char>(len >> 8));
+    out->push_back(static_cast<char>(len & 0xFF));
+    if (len > 0) {
+      out->append(reinterpret_cast<const char *>(pkey_columns[i].data), len);
+    }
+  }
   return false;
+}
+
+// The primary key in a document key, when it is one integer column of at
+// most 8 bytes. InnoDB stores a signed integer big-endian with the sign bit
+// flipped.
+// TODO(villagesql): an unsigned key is read as signed; the index does not
+// know the key's type.
+bool pk_int_of(std::string_view key, int64_t *out) {
+  if (key.size() < 10) return false;
+  const uint32_t len = (static_cast<uint8_t>(key[8]) << 8) |
+                       static_cast<uint8_t>(key[9]);
+  if (len < 1 || len > 8 || key.size() != 10 + len) return false;
+  uint64_t v = 0;
+  for (char c : key.substr(10)) v = (v << 8) | static_cast<uint8_t>(c);
+  const uint32_t bits = 8 * len;
+  v ^= uint64_t{1} << (bits - 1);
+  if (bits < 64 && ((v >> (bits - 1)) & 1) != 0) v |= ~uint64_t{0} << bits;
+  *out = static_cast<int64_t>(v);
+  return true;
 }
 
 Index::StorageRef encode_storage_ref(Space::Ref space, Page::Ref meta) {
@@ -190,13 +225,28 @@ struct ScoringEntry {
   scoring::CollectionStats stats;
   std::vector<query::QueryTerm> terms;
   std::vector<uint64_t> doc_freq;
+  // The score of each hit the scan returned, by its primary key.
+  std::unordered_map<int64_t, double> hit_scores;
 };
 
 thread_local std::vector<ScoringEntry> tl_scoring;
 thread_local uint64_t tl_next_scoring_id = 1;
 
+void record_hit_score(uint64_t scoring_id, std::string_view key,
+                      double score) {
+  int64_t pk = 0;
+  if (!pk_int_of(key, &pk)) return;
+  for (ScoringEntry &e : tl_scoring) {
+    if (e.id == scoring_id) {
+      e.hit_scores[pk] = score;
+      return;
+    }
+  }
+}
+
 struct Cursor {
-  Cursor(const Index &index, Bm25Index *bi) : oracle(index), bi(bi) {}
+  Cursor(const Index &index, Bm25Index *bi)
+      : oracle(index), bi(bi), num_pk(index.get_primary_num_key_cols()) {}
 
   // Moves to the next hit.
   bool advance(bool *eof, char *err, uint32_t err_len) {
@@ -207,12 +257,14 @@ struct Cursor {
       if (!decode_ref(hit.pk, &ref)) {
         return fail(err, err_len, "corrupt document key in the index");
       }
+      record_hit_score(scoring_id, hit.pk, hit.score);
     }
     return false;
   }
 
   VefTrxOracle oracle;
   Bm25Index *bi;
+  uint32_t num_pk;
   std::string query;
   bool locking = false;
   std::unique_ptr<vix::Scan> scan;
@@ -368,13 +420,15 @@ bool load(StorageCtx *ctx, const Index &index, Index::StorageRef storage_ref,
 }
 
 bool insert(StorageCtx *ctx, const Index &index, Segment::TrxRef trx_ref,
-            KeyPartData *key_columns, KeyPartData * /*pkey_columns*/,
+            KeyPartData *key_columns, KeyPartData *pkey_columns,
             IndexScanKey::KeyPartRef * /*key_ref*/, char *err,
             uint32_t err_len) {
   // NULL is not indexed.
   if (key_columns == nullptr || key_columns[0].data == nullptr) return false;
   std::string key;
-  if (key_ref_of(index, key_columns[0], &key, err, err_len)) return true;
+  if (key_ref_of(index, key_columns[0], pkey_columns, &key, err, err_len)) {
+    return true;
+  }
   // DOC is this extension's own type, so the index reads its values itself.
   std::string_view text;
   if (!key_doc_text(key_columns[0].data, key_columns[0].length, &text)) {
@@ -386,21 +440,25 @@ bool insert(StorageCtx *ctx, const Index &index, Segment::TrxRef trx_ref,
 
 bool mark_delete(StorageCtx *ctx, const Index &index, Segment::TrxRef trx_ref,
                  IndexScanKey::KeyPartRef * /*key_ref*/,
-                 KeyPartData *key_columns, KeyPartData * /*pkey_columns*/,
+                 KeyPartData *key_columns, KeyPartData *pkey_columns,
                  bool delete_mark, char *err, uint32_t err_len) {
   if (key_columns == nullptr || key_columns[0].data == nullptr) return false;
   std::string key;
-  if (key_ref_of(index, key_columns[0], &key, err, err_len)) return true;
+  if (key_ref_of(index, key_columns[0], pkey_columns, &key, err, err_len)) {
+    return true;
+  }
   vix::Status s = ctx->user()->text->mark_delete(key, trx_ref, delete_mark);
   return s.is_ok() ? false : fail(err, err_len, s);
 }
 
 bool purge(StorageCtx *ctx, const Index &index, Segment::TrxRef trx_ref,
            IndexScanKey::KeyPartRef * /*key_ref*/, KeyPartData *key_columns,
-           KeyPartData * /*pkey_columns*/, char *err, uint32_t err_len) {
+           KeyPartData *pkey_columns, char *err, uint32_t err_len) {
   if (key_columns == nullptr || key_columns[0].data == nullptr) return false;
   std::string key;
-  if (key_ref_of(index, key_columns[0], &key, err, err_len)) return true;
+  if (key_ref_of(index, key_columns[0], pkey_columns, &key, err, err_len)) {
+    return true;
+  }
   const VefTrxOracle oracle(index);
   vix::Status s = ctx->user()->text->purge(key, trx_ref, oracle);
   return s.is_ok() ? false : fail(err, err_len, s);
@@ -503,10 +561,30 @@ bool position(Index::Cursor cursor, Index::CursorOp op, bool *eof, char *err,
 
 bool fetch(Index::Cursor cursor, IndexScanKey::KeyPartRef *key_ref,
            IndexScanKey::KeyPartRef *key_column_refs,
-           KeyPartData * /*key_columns*/, KeyPartData * /*pkey_columns*/,
+           KeyPartData * /*key_columns*/, KeyPartData *pkey_columns,
            Segment::TrxRef *trx_ref, char *err, uint32_t err_len) {
   const auto *c = static_cast<const Cursor *>(cursor);
   if (!c->has_hit) return fail(err, err_len, "fetch past the end of the scan");
+  // The primary key follows the column reference in the document key; the
+  // pointers stay valid until the cursor moves.
+  if (pkey_columns != nullptr) {
+    const std::string &key = c->hit.pk;
+    size_t pos = 8;
+    for (uint32_t i = 0; i < c->num_pk; i++) {
+      if (pos + 2 > key.size()) {
+        return fail(err, err_len, "document key has no primary key");
+      }
+      const uint32_t len = (static_cast<uint8_t>(key[pos]) << 8) |
+                           static_cast<uint8_t>(key[pos + 1]);
+      pos += 2;
+      if (pos + len > key.size()) {
+        return fail(err, err_len, "corrupt primary key in the document key");
+      }
+      pkey_columns[i] = {
+          reinterpret_cast<const unsigned char *>(key.data() + pos), len};
+      pos += len;
+    }
+  }
   // The column reference: the server reads the value from the column store
   // and the primary key from its mapping B-tree.
   if (key_ref != nullptr) *key_ref = c->ref;
@@ -596,6 +674,34 @@ bool standalone_score(std::string_view doc, std::string_view query,
     sum += scorer.score(it->second, scoring::encode_length(length));
   }
   *score = sum;
+  return true;
+}
+
+bool score_by_pk(int64_t pk, std::string_view query, double *score,
+                 std::string *error) {
+  const ScoringEntry *found = nullptr;
+  double value = 0.0;
+  for (auto it = tl_scoring.rbegin(); it != tl_scoring.rend(); ++it) {
+    if (it->query != query) continue;
+    const auto hit = it->hit_scores.find(pk);
+    if (hit == it->hit_scores.end()) continue;
+    if (found == nullptr) {
+      found = &*it;
+      value = hit->second;
+    } else if (found->index != it->index) {
+      *error =
+          "bm25_score() cannot tell which index's scan to use: scans of two "
+          "bm25 indexes with the same query text returned this key";
+      return false;
+    }
+  }
+  if (found == nullptr) {
+    *error =
+        "bm25_score() found no score: the row was not returned by an open "
+        "bm25 scan with the same query text";
+    return false;
+  }
+  *score = value;
   return true;
 }
 

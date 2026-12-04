@@ -218,6 +218,35 @@ void bm25_distance_impl(CustomArg doc, BinaryArg query, RealResult out) {
   out.set(-score);
 }
 
+// bm25_score(pk, query): the score the bm25 scan with this query text ranked
+// the row with this primary key by, without reading its document. Higher is
+// better (it is -bm25_distance).
+void bm25_score_impl(IntArg pk, BinaryArg query, RealResult out) {
+  if (pk.is_null() || query.is_null()) {
+    out.set_null();
+    return;
+  }
+  std::string_view value;
+  QueryValue parts;
+  if (!query_bytes_text(query.value(), &value) ||
+      !decode_query_value(value, &parts)) {
+    out.error("bm25_score: invalid query");
+    return;
+  }
+  double score = 0.0;
+  std::string error;
+  try {
+    if (!vts::vef::score_by_pk(pk.value(), parts.text, &score, &error)) {
+      out.error(error);
+      return;
+    }
+  } catch (...) {
+    out.error("bm25_score: internal error");
+    return;
+  }
+  out.set(score);
+}
+
 // bm25_query(text, filter): a ranked query with a Boolean filter, as one
 // value (vef/query_value.h). A NULL filter is no filter.
 void bm25_query_impl(StringArg text, StringArg filter, StringResult out) {
@@ -322,7 +351,8 @@ static constexpr auto BM25_INDEX =
             .end<&vts::vef::end>()
         .global()
             .capabilities(Index::Support::KNN)
-            .storage_props(Index::Storage::HAS_COLUMN_REF)
+            .storage_props(Index::Storage::HAS_COLUMN_REF |
+                           Index::Storage::HAS_ROW_REF)
             .options<vts::vef::Bm25Options, &vts::vef::Bm25Options::parse>()
         .build();
 // clang-format on
@@ -366,6 +396,11 @@ VEF_GENERATE_ENTRY_POINTS(
     .with(INDEX_PROFILE)
     .type(DOC)
     .func(BM25_DISTANCE_FN)
+    .func(::vsql::make_func<&bm25_score_impl>("bm25_score")
+              .returns(::vsql::REAL)
+              .param(::vsql::INT)
+              .param(::vsql::BINARY)
+              .build())
     .func(::vsql::make_func<&bm25_query_impl>("bm25_query")
               .returns(::vsql::STRING)
               .param(::vsql::STRING)
