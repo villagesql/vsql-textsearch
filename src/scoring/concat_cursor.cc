@@ -35,10 +35,7 @@ void ConcatCursor::settle() {
          parts_[current_]->doc() == kNoMoreDocs) {
     current_++;
   }
-}
-
-DocId ConcatCursor::doc() const {
-  return current_ < parts_.size() ? parts_[current_]->doc() : kNoMoreDocs;
+  doc_ = current_ < parts_.size() ? parts_[current_]->doc() : kNoMoreDocs;
 }
 
 void ConcatCursor::next() {
@@ -48,9 +45,11 @@ void ConcatCursor::next() {
 }
 
 void ConcatCursor::advance(DocId target) {
+  if (doc_ >= target) return;
   while (current_ < parts_.size()) {
     parts_[current_]->advance(target);
-    if (parts_[current_]->doc() != kNoMoreDocs) return;
+    doc_ = parts_[current_]->doc();
+    if (doc_ != kNoMoreDocs) return;
     current_++;
   }
 }

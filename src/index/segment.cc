@@ -516,43 +516,43 @@ class SegmentCursor final : public scoring::PostingCursor {
       max_tf_ = std::max(max_tf_, skip.max_tf);
       min_norm_ = std::min(min_norm_, skip.min_norm);
       skips_.push_back(skip);
+      last_docs_.push_back(segment_->ids_[skip.last]);
     }
     load(0);
   }
 
-  scoring::DocId doc() const override {
-    return exhausted_ ? scoring::kNoMoreDocs : segment_->ids_[locals_[pos_]];
-  }
+  scoring::DocId doc() const override { return doc_; }
 
   void next() override {
     if (exhausted_) return;
-    if (++pos_ < locals_.size()) return;
+    if (++pos_ < docs_.size()) {
+      doc_ = docs_[pos_];
+      return;
+    }
     load(block_ + 1);
   }
 
   void advance(scoring::DocId target) override {
-    if (exhausted_ || doc() >= target) return;
-    const size_t local = segment_->lower_local(target);
-    if (skips_[block_].last < local) {
-      const size_t b = first_block_from(block_ + 1, local);
-      if (b == skips_.size()) {
-        exhausted_ = true;
-        return;
-      }
-      load(b);
+    if (exhausted_ || doc_ >= target) return;
+    if (last_docs_[block_] < target) {
+      load(first_block_from(block_ + 1, target));
       if (exhausted_) return;
     }
-    while (locals_[pos_] < local) pos_++;
+    while (docs_[pos_] < target) pos_++;
+    doc_ = docs_[pos_];
   }
 
   uint32_t tf() const override { return tfs_[pos_]; }
   uint8_t norm() const override { return segment_->norms_[locals_[pos_]]; }
 
   bool block_info(scoring::DocId target, BlockInfo *out) const override {
-    const size_t b = first_block_from(0, segment_->lower_local(target));
+    // Callers ask about targets at or after the current block, so the
+    // search usually starts, and ends, there.
+    const size_t from =
+        block_ > 0 && target > last_docs_[block_ - 1] ? block_ : 0;
+    const size_t b = first_block_from(from, target);
     if (b == skips_.size()) return false;
-    *out = BlockInfo{segment_->ids_[skips_[b].last], skips_[b].max_tf,
-                     skips_[b].min_norm};
+    *out = BlockInfo{last_docs_[b], skips_[b].max_tf, skips_[b].min_norm};
     return true;
   }
 
@@ -606,22 +606,28 @@ class SegmentCursor final : public scoring::PostingCursor {
     return true;
   }
 
-  // The first block at or after from whose last local id is >= local.
-  size_t first_block_from(size_t from, uint64_t local) const {
+  // The first block at or after from whose last document is >= target.
+  size_t first_block_from(size_t from, scoring::DocId target) const {
+    if (from < last_docs_.size() && last_docs_[from] >= target) return from;
     auto it = std::lower_bound(
-        skips_.begin() + static_cast<std::ptrdiff_t>(from), skips_.end(),
-        local, [](const Skip &s, uint64_t l) { return s.last < l; });
-    return static_cast<size_t>(it - skips_.begin());
+        last_docs_.begin() + static_cast<std::ptrdiff_t>(from),
+        last_docs_.end(), target);
+    return static_cast<size_t>(it - last_docs_.begin());
+  }
+
+  void exhaust() {
+    exhausted_ = true;
+    doc_ = scoring::kNoMoreDocs;
   }
 
   void fail(const std::string &message) {
     if (error_ != nullptr && error_->empty()) *error_ = message;
-    exhausted_ = true;
+    exhaust();
   }
 
   void load(size_t b) {
     if (b >= skips_.size()) {
-      exhausted_ = true;
+      exhaust();
       return;
     }
     const Skip &skip = skips_[b];
@@ -634,6 +640,7 @@ class SegmentCursor final : public scoring::PostingCursor {
     }
     bytes::Reader r(data);
     locals_.clear();
+    docs_.clear();
     tfs_.clear();
     uint64_t local = b == 0 ? 0 : skips_[b - 1].last;
     for (size_t i = 0; i < skip.count; i++) {
@@ -651,6 +658,7 @@ class SegmentCursor final : public scoring::PostingCursor {
         return;
       }
       locals_.push_back(static_cast<uint32_t>(local));
+      docs_.push_back(segment_->ids_[local]);
       tfs_.push_back(static_cast<uint32_t>(tf));
     }
     if (local != skip.last || !r.empty()) {
@@ -659,17 +667,23 @@ class SegmentCursor final : public scoring::PostingCursor {
     }
     block_ = b;
     pos_ = 0;
+    doc_ = docs_[0];
   }
 
   std::shared_ptr<const Segment> segment_;
   std::string *error_;
   std::vector<Skip> skips_;
+  // Global id of each block's last document.
+  std::vector<scoring::DocId> last_docs_;
   uint32_t max_tf_ = 0;
   uint8_t min_norm_ = 255;
   size_t block_ = 0;
   std::vector<uint32_t> locals_;
+  // Global ids of the current block's documents.
+  std::vector<scoring::DocId> docs_;
   std::vector<uint32_t> tfs_;
   size_t pos_ = 0;
+  scoring::DocId doc_ = scoring::kNoMoreDocs;
   bool exhausted_ = false;
   // The positions of block positions_block_, and where each document's
   // start.
