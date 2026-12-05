@@ -73,6 +73,23 @@ the same query text are open, as for a row of one index scored inside a
 subquery ordered on the other: the score cannot tell which index's
 statistics to use.
 
+`bm25_score(pk, 'query')` returns the score (`-bm25_distance`) that the
+open scan with the same query text gave the row with primary key `pk`,
+without reading its document, so selecting the score costs much less than
+`bm25_distance` in the select list:
+
+```sql
+SELECT id, bm25_score(id, 'lazy fox') AS score
+FROM docs ORDER BY bm25_distance(body, 'lazy fox') LIMIT 10;
+```
+
+It only works for a table whose primary key is a single signed integer
+column, such as `INT` or `BIGINT`. With an `UNSIGNED` key, a key of several
+columns or a non-integer key it fails with "found no score". For a row the
+scan did not return it fails the same way. An `UNSIGNED` key can also, in
+rare cases, return the score of another row (one whose id differs by
+2^(bits-1)), so do not use it on such tables.
+
 `DOC(n)` is text of up to `n` bytes of UTF-8, `n` from 1 to 16303. The
 extension keeps DOC values in its own column store, in fixed-size records
 of `n + 2` bytes, and the row holds a reference to the value. Choose `n`

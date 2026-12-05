@@ -1,0 +1,97 @@
+INSTALL EXTENSION vsql_textsearch;
+#
+# Signed integer keys
+#
+CREATE TABLE ti (id INT PRIMARY KEY, body DOC(200));
+CREATE INDEX idx ON ti (body) USING EXTENDED(vsql_textsearch.bm25);
+INSERT INTO ti VALUES
+(-2147483648, 'fox fox fox'), (-5, 'fox and dog'), (0, 'dog'),
+(7, 'the quick brown fox jumps'), (2147483647, 'fox');
+# The score equals -bm25_distance for every returned row.
+# Expected: all four fox rows (not 0), all same = 1
+SELECT id, ABS(bm25_score(id, 'fox') + bm25_distance(body, 'fox')) < 1e-9
+AS same
+FROM ti ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+id	same
+-2147483648	1
+2147483647	1
+-5	1
+7	1
+# Selected without the distance
+SELECT id, bm25_score(id, 'fox') > 0 AS positive
+FROM ti ORDER BY bm25_distance(body, 'fox') LIMIT 2;
+id	positive
+-2147483648	1
+2147483647	1
+# A row the scan did not return: error
+SELECT id, bm25_score(0, 'fox')
+FROM ti ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+ERROR HY000: VDF error in function 'bm25_score': bm25_score() found no score: the row was not returned by an open bm25 scan with the same query text, or the table's primary key is not a single signed integer column
+# No open scan: error
+SELECT bm25_score(7, 'fox');
+ERROR HY000: VDF error in function 'bm25_score': bm25_score() found no score: the row was not returned by an open bm25 scan with the same query text, or the table's primary key is not a single signed integer column
+# NULL arguments give NULL
+SELECT id, bm25_score(NULL, 'fox') AS a, bm25_score(id, NULL) AS b
+FROM ti ORDER BY bm25_distance(body, 'fox') LIMIT 1;
+id	a	b
+-2147483648	NULL	NULL
+DROP TABLE ti;
+CREATE TABLE tb (id BIGINT PRIMARY KEY, body DOC(200));
+CREATE INDEX idx ON tb (body) USING EXTENDED(vsql_textsearch.bm25);
+INSERT INTO tb VALUES
+(-9223372036854775808, 'fox'), (-1, 'fox dog'),
+(9223372036854775807, 'fox fox');
+# Expected: all same = 1
+SELECT id, ABS(bm25_score(id, 'fox') + bm25_distance(body, 'fox')) < 1e-9
+AS same
+FROM tb ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+id	same
+9223372036854775807	1
+-9223372036854775808	1
+-1	1
+DROP TABLE tb;
+CREATE TABLE ts (id SMALLINT PRIMARY KEY, body DOC(200));
+CREATE INDEX idx ON ts (body) USING EXTENDED(vsql_textsearch.bm25);
+INSERT INTO ts VALUES (-32768, 'fox'), (3, 'fox dog'), (32767, 'fox fox');
+# Expected: all same = 1
+SELECT id, ABS(bm25_score(id, 'fox') + bm25_distance(body, 'fox')) < 1e-9
+AS same
+FROM ts ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+id	same
+32767	1
+-32768	1
+3	1
+DROP TABLE ts;
+#
+# Keys bm25_score does not support
+#
+# UNSIGNED: the key is read as signed, so the row is not found
+CREATE TABLE tu (id INT UNSIGNED PRIMARY KEY, body DOC(200));
+CREATE INDEX idx ON tu (body) USING EXTENDED(vsql_textsearch.bm25);
+INSERT INTO tu VALUES (5, 'fox'), (6, 'fox dog');
+SELECT id, bm25_score(id, 'fox')
+FROM tu ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+ERROR HY000: VDF error in function 'bm25_score': bm25_score() found no score: the row was not returned by an open bm25 scan with the same query text, or the table's primary key is not a single signed integer column
+# The search itself works. Expected: 5, 6
+SELECT id FROM tu ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+id
+5
+6
+DROP TABLE tu;
+# Two key columns
+CREATE TABLE tm (a INT, b INT, body DOC(200), PRIMARY KEY (a, b));
+CREATE INDEX idx ON tm (body) USING EXTENDED(vsql_textsearch.bm25);
+INSERT INTO tm VALUES (1, 1, 'fox'), (1, 2, 'fox dog');
+SELECT a, b, bm25_score(a, 'fox')
+FROM tm ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+ERROR HY000: VDF error in function 'bm25_score': bm25_score() found no score: the row was not returned by an open bm25 scan with the same query text, or the table's primary key is not a single signed integer column
+DROP TABLE tm;
+# A string key
+CREATE TABLE tv (id VARCHAR(10) PRIMARY KEY, body DOC(200));
+CREATE INDEX idx ON tv (body) USING EXTENDED(vsql_textsearch.bm25);
+INSERT INTO tv VALUES ('a', 'fox'), ('b', 'fox dog');
+SELECT id, bm25_score(1, 'fox')
+FROM tv ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+ERROR HY000: VDF error in function 'bm25_score': bm25_score() found no score: the row was not returned by an open bm25 scan with the same query text, or the table's primary key is not a single signed integer column
+DROP TABLE tv;
+UNINSTALL EXTENSION vsql_textsearch;

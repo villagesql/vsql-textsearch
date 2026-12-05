@@ -1,0 +1,94 @@
+# bm25_score(pk, query): the score an open bm25 scan with the same query
+# text gave the row with this primary key. It supports a primary key of one
+# signed integer column; other keys fail as if the row was not returned.
+
+INSTALL EXTENSION vsql_textsearch;
+
+--echo #
+--echo # Signed integer keys
+--echo #
+
+CREATE TABLE ti (id INT PRIMARY KEY, body DOC(200));
+CREATE INDEX idx ON ti (body) USING EXTENDED(vsql_textsearch.bm25);
+INSERT INTO ti VALUES
+  (-2147483648, 'fox fox fox'), (-5, 'fox and dog'), (0, 'dog'),
+  (7, 'the quick brown fox jumps'), (2147483647, 'fox');
+
+--echo # The score equals -bm25_distance for every returned row.
+--echo # Expected: all four fox rows (not 0), all same = 1
+SELECT id, ABS(bm25_score(id, 'fox') + bm25_distance(body, 'fox')) < 1e-9
+       AS same
+FROM ti ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+
+--echo # Selected without the distance
+SELECT id, bm25_score(id, 'fox') > 0 AS positive
+FROM ti ORDER BY bm25_distance(body, 'fox') LIMIT 2;
+
+--echo # A row the scan did not return: error
+--error 3200
+SELECT id, bm25_score(0, 'fox')
+FROM ti ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+
+--echo # No open scan: error
+--error 3200
+SELECT bm25_score(7, 'fox');
+
+--echo # NULL arguments give NULL
+SELECT id, bm25_score(NULL, 'fox') AS a, bm25_score(id, NULL) AS b
+FROM ti ORDER BY bm25_distance(body, 'fox') LIMIT 1;
+DROP TABLE ti;
+
+CREATE TABLE tb (id BIGINT PRIMARY KEY, body DOC(200));
+CREATE INDEX idx ON tb (body) USING EXTENDED(vsql_textsearch.bm25);
+INSERT INTO tb VALUES
+  (-9223372036854775808, 'fox'), (-1, 'fox dog'),
+  (9223372036854775807, 'fox fox');
+--echo # Expected: all same = 1
+SELECT id, ABS(bm25_score(id, 'fox') + bm25_distance(body, 'fox')) < 1e-9
+       AS same
+FROM tb ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+DROP TABLE tb;
+
+CREATE TABLE ts (id SMALLINT PRIMARY KEY, body DOC(200));
+CREATE INDEX idx ON ts (body) USING EXTENDED(vsql_textsearch.bm25);
+INSERT INTO ts VALUES (-32768, 'fox'), (3, 'fox dog'), (32767, 'fox fox');
+--echo # Expected: all same = 1
+SELECT id, ABS(bm25_score(id, 'fox') + bm25_distance(body, 'fox')) < 1e-9
+       AS same
+FROM ts ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+DROP TABLE ts;
+
+--echo #
+--echo # Keys bm25_score does not support
+--echo #
+
+--echo # UNSIGNED: the key is read as signed, so the row is not found
+CREATE TABLE tu (id INT UNSIGNED PRIMARY KEY, body DOC(200));
+CREATE INDEX idx ON tu (body) USING EXTENDED(vsql_textsearch.bm25);
+INSERT INTO tu VALUES (5, 'fox'), (6, 'fox dog');
+--error 3200
+SELECT id, bm25_score(id, 'fox')
+FROM tu ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+--echo # The search itself works. Expected: 5, 6
+SELECT id FROM tu ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+DROP TABLE tu;
+
+--echo # Two key columns
+CREATE TABLE tm (a INT, b INT, body DOC(200), PRIMARY KEY (a, b));
+CREATE INDEX idx ON tm (body) USING EXTENDED(vsql_textsearch.bm25);
+INSERT INTO tm VALUES (1, 1, 'fox'), (1, 2, 'fox dog');
+--error 3200
+SELECT a, b, bm25_score(a, 'fox')
+FROM tm ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+DROP TABLE tm;
+
+--echo # A string key
+CREATE TABLE tv (id VARCHAR(10) PRIMARY KEY, body DOC(200));
+CREATE INDEX idx ON tv (body) USING EXTENDED(vsql_textsearch.bm25);
+INSERT INTO tv VALUES ('a', 'fox'), ('b', 'fox dog');
+--error 3200
+SELECT id, bm25_score(1, 'fox')
+FROM tv ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+DROP TABLE tv;
+
+UNINSTALL EXTENSION vsql_textsearch;
