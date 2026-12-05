@@ -37,7 +37,6 @@ constexpr uint8_t kVersion = 4;
 constexpr size_t kHeaderSize = 88;
 constexpr size_t kMetaSize = 17;  // flags, inserting trx, deleting trx
 constexpr size_t kSkipSize = 26;  // see Skip
-constexpr size_t kMaxVarintBytes = 10;  // a uint64_t
 
 static_assert(kRecordFlagsOffset == 0 && kRecordDelTrxOffset == 9,
               "doc state uses the document record header layout");
@@ -522,8 +521,6 @@ struct Segment::SkipTable {
   std::vector<Skip> skips;
   // Global id of each block's last document.
   std::vector<scoring::DocId> last_docs;
-  // Global id of the first document of the first block.
-  scoring::DocId first_doc = 0;
   uint32_t max_tf = 0;
   uint8_t min_norm = 255;
 };
@@ -556,16 +553,6 @@ Status Segment::skip_table(const TermInfo &info,
     table->skips.push_back(skip);
     table->last_docs.push_back(ids_[skip.last]);
   }
-  // The first block starts with its first document's local id.
-  const Skip &first = table->skips.front();
-  s = storage_->read(blob_, first.data,
-                     std::min<size_t>(first.length, kMaxVarintBytes),
-                     &data);
-  if (!s.is_ok()) return s;
-  bytes::Reader r(data);
-  uint64_t local;
-  if (!r.varint(&local) || local > first.last) return corrupt("bad block");
-  table->first_doc = ids_[local];
 
   std::lock_guard guard(cache_mutex_);
   if (skip_cache_.size() >= kMaxCachedTerms) skip_cache_.clear();
@@ -575,10 +562,7 @@ Status Segment::skip_table(const TermInfo &info,
 }
 
 // Postings of one term in a segment, read a block at a time. Positions in
-// the postings are local ids; doc() maps them to global ids. A cursor starts
-// on the list's first document without reading its block, which it decodes
-// only when it needs the block's postings: a cursor that advances past the
-// first block never reads it.
+// the postings are local ids; doc() maps them to global ids.
 class SegmentCursor final : public scoring::PostingCursor {
  public:
   SegmentCursor(std::shared_ptr<const Segment> segment, const TermInfo &info,
@@ -589,13 +573,18 @@ class SegmentCursor final : public scoring::PostingCursor {
       fail(s.message());
       return;
     }
-    doc_ = table_->first_doc;
+    // The table is shared and immutable; the hot paths read its arrays
+    // directly.
+    skips_ = table_->skips.data();
+    last_docs_ = table_->last_docs.data();
+    blocks_ = table_->skips.size();
+    load(0);
   }
 
   scoring::DocId doc() const override { return doc_; }
 
   void next() override {
-    if (exhausted_ || !decode()) return;
+    if (exhausted_) return;
     if (++pos_ < docs_.size()) {
       doc_ = docs_[pos_];
       return;
@@ -605,32 +594,26 @@ class SegmentCursor final : public scoring::PostingCursor {
 
   void advance(scoring::DocId target) override {
     if (exhausted_ || doc_ >= target) return;
-    if (table_->last_docs[block_] < target) {
+    if (last_docs_[block_] < target) {
       load(first_block_from(block_ + 1, target));
-    } else {
-      decode();
+      if (exhausted_) return;
     }
-    if (exhausted_) return;
     while (docs_[pos_] < target) pos_++;
     doc_ = docs_[pos_];
   }
 
-  uint32_t tf() const override { return decode() ? tfs_[pos_] : 0; }
-  uint8_t norm() const override {
-    return decode() ? segment_->norms_[locals_[pos_]] : 0;
-  }
+  uint32_t tf() const override { return tfs_[pos_]; }
+  uint8_t norm() const override { return segment_->norms_[locals_[pos_]]; }
 
   bool block_info(scoring::DocId target, BlockInfo *out) const override {
-    if (table_ == nullptr) return false;
-    const std::vector<scoring::DocId> &last_docs = table_->last_docs;
     // Callers ask about targets at or after the current block, so the
     // search usually starts, and ends, there.
     const size_t from =
-        block_ > 0 && target > last_docs[block_ - 1] ? block_ : 0;
+        block_ > 0 && target > last_docs_[block_ - 1] ? block_ : 0;
     const size_t b = first_block_from(from, target);
-    if (b == last_docs.size()) return false;
-    const Skip &skip = table_->skips[b];
-    *out = BlockInfo{last_docs[b], skip.max_tf, skip.min_norm};
+    if (b == blocks_) return false;
+    const Skip &skip = skips_[b];
+    *out = BlockInfo{last_docs_[b], skip.max_tf, skip.min_norm};
     return true;
   }
 
@@ -642,7 +625,7 @@ class SegmentCursor final : public scoring::PostingCursor {
   }
 
   bool positions(std::vector<uint32_t> *out) override {
-    if (exhausted_ || !decode()) return false;
+    if (exhausted_) return false;
     if (positions_block_ != block_ && !load_positions()) return false;
     out->insert(out->end(),
                 positions_.begin() + static_cast<std::ptrdiff_t>(starts_[pos_]),
@@ -652,17 +635,10 @@ class SegmentCursor final : public scoring::PostingCursor {
   }
 
  private:
-  // Decodes the current block if it is not yet. False if the cursor is
-  // exhausted or the block is corrupt.
-  bool decode() const {
-    if (!decoded_ && !exhausted_) load(block_);
-    return !exhausted_;
-  }
-
   // Reads and decodes the current block's positions, which only phrases
   // need, so scoring never reads them.
   bool load_positions() {
-    const Skip &skip = table_->skips[block_];
+    const Skip &skip = skips_[block_];
     std::string data;
     Status s = segment_->storage_->read(
         segment_->blob_, skip.data + skip.length, skip.pos_length, &data);
@@ -695,36 +671,33 @@ class SegmentCursor final : public scoring::PostingCursor {
     return true;
   }
 
-  // The first block at or after from whose last document is >= target.
+  // The first block at or after from whose last document is >= target
+  // (blocks_ if none).
   size_t first_block_from(size_t from, scoring::DocId target) const {
-    const std::vector<scoring::DocId> &last_docs = table_->last_docs;
-    if (from < last_docs.size() && last_docs[from] >= target) return from;
-    auto it = std::lower_bound(
-        last_docs.begin() + static_cast<std::ptrdiff_t>(from), last_docs.end(),
-        target);
-    return static_cast<size_t>(it - last_docs.begin());
+    if (from < blocks_ && last_docs_[from] >= target) return from;
+    const scoring::DocId *it =
+        std::lower_bound(last_docs_ + std::min(from, blocks_),
+                         last_docs_ + blocks_, target);
+    return static_cast<size_t>(it - last_docs_);
   }
 
-  void exhaust() const {
+  void exhaust() {
     exhausted_ = true;
     doc_ = scoring::kNoMoreDocs;
   }
 
-  void fail(const std::string &message) const {
+  void fail(const std::string &message) {
     if (error_ != nullptr && error_->empty()) *error_ = message;
     exhaust();
   }
 
-  // Decodes block b and moves to its first document. Const because tf()
-  // and norm() decode the first block on demand; the block state is
-  // mutable.
-  void load(size_t b) const {
-    const std::vector<Skip> &skips = table_->skips;
-    if (b >= skips.size()) {
+  // Decodes block b and moves to its first document.
+  void load(size_t b) {
+    if (b >= blocks_) {
       exhaust();
       return;
     }
-    const Skip &skip = skips[b];
+    const Skip &skip = skips_[b];
     Status s = segment_->storage_->read(segment_->blob_, skip.data,
                                         skip.length, &data_);
     if (!s.is_ok()) {
@@ -735,7 +708,7 @@ class SegmentCursor final : public scoring::PostingCursor {
     locals_.clear();
     docs_.clear();
     tfs_.clear();
-    uint64_t local = b == 0 ? 0 : skips[b - 1].last;
+    uint64_t local = b == 0 ? 0 : skips_[b - 1].last;
     for (size_t i = 0; i < skip.count; i++) {
       uint64_t delta;
       uint64_t tf;
@@ -761,24 +734,25 @@ class SegmentCursor final : public scoring::PostingCursor {
     block_ = b;
     pos_ = 0;
     doc_ = docs_[0];
-    decoded_ = true;
   }
 
   std::shared_ptr<const Segment> segment_;
   std::string *error_;
+  // The term's skip table, and its arrays.
   std::shared_ptr<const Segment::SkipTable> table_;
-  // The current block and position. Mutable: decode() fills them from a
-  // const call.
-  mutable size_t block_ = 0;
-  mutable bool decoded_ = false;
-  mutable std::string data_;  // the block's bytes, reused between blocks
-  mutable std::vector<uint32_t> locals_;
+  const Skip *skips_ = nullptr;
+  const scoring::DocId *last_docs_ = nullptr;
+  size_t blocks_ = 0;
+  // The current block and position.
+  size_t block_ = 0;
+  std::string data_;  // the block's bytes, reused between blocks
+  std::vector<uint32_t> locals_;
   // Global ids of the current block's documents.
-  mutable std::vector<scoring::DocId> docs_;
-  mutable std::vector<uint32_t> tfs_;
-  mutable size_t pos_ = 0;
-  mutable scoring::DocId doc_ = scoring::kNoMoreDocs;
-  mutable bool exhausted_ = false;
+  std::vector<scoring::DocId> docs_;
+  std::vector<uint32_t> tfs_;
+  size_t pos_ = 0;
+  scoring::DocId doc_ = scoring::kNoMoreDocs;
+  bool exhausted_ = false;
   // The positions of block positions_block_, and where each document's
   // start.
   size_t positions_block_ = std::numeric_limits<size_t>::max();
