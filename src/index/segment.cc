@@ -37,6 +37,7 @@ constexpr uint8_t kVersion = 4;
 constexpr size_t kHeaderSize = 88;
 constexpr size_t kMetaSize = 17;  // flags, inserting trx, deleting trx
 constexpr size_t kSkipSize = 26;  // see Skip
+constexpr size_t kMaxVarintBytes = 10;  // a uint64_t
 
 static_assert(kRecordFlagsOffset == 0 && kRecordDelTrxOffset == 9,
               "doc state uses the document record header layout");
@@ -427,6 +428,26 @@ Status Segment::export_live(const std::vector<DocMeta> &metas,
 
 Status Segment::lookup(std::string_view term, bool *found,
                        TermInfo *info) const {
+  {
+    std::lock_guard guard(cache_mutex_);
+    const auto it = term_cache_.find(std::string(term));
+    if (it != term_cache_.end()) {
+      *found = it->second.has_value();
+      if (*found) *info = *it->second;
+      return Status::ok();
+    }
+  }
+  Status s = lookup_uncached(term, found, info);
+  if (!s.is_ok()) return s;
+  std::lock_guard guard(cache_mutex_);
+  if (term_cache_.size() >= kMaxCachedTerms) term_cache_.clear();
+  term_cache_.emplace(term, *found ? std::optional<TermInfo>(*info)
+                                   : std::nullopt);
+  return Status::ok();
+}
+
+Status Segment::lookup_uncached(std::string_view term, bool *found,
+                                TermInfo *info) const {
   *found = false;
   // The last sparse entry not after term starts the run that may hold it.
   auto it = std::upper_bound(
@@ -497,39 +518,84 @@ Status Segment::lookup_prefix(
   return Status::ok();
 }
 
+struct Segment::SkipTable {
+  std::vector<Skip> skips;
+  // Global id of each block's last document.
+  std::vector<scoring::DocId> last_docs;
+  // Global id of the first document of the first block.
+  scoring::DocId first_doc = 0;
+  uint32_t max_tf = 0;
+  uint8_t min_norm = 255;
+};
+
+Status Segment::skip_table(const TermInfo &info,
+                           std::shared_ptr<const SkipTable> *out) const {
+  {
+    std::lock_guard guard(cache_mutex_);
+    const auto it = skip_cache_.find(info.postings);
+    if (it != skip_cache_.end()) {
+      *out = it->second;
+      return Status::ok();
+    }
+  }
+  std::string data;
+  Status s = storage_->read(blob_, info.postings, kSkipSize * info.blocks,
+                            &data);
+  if (!s.is_ok()) return s;
+  auto table = std::make_shared<SkipTable>();
+  table->skips.reserve(info.blocks);
+  table->last_docs.reserve(info.blocks);
+  for (uint32_t b = 0; b < info.blocks; b++) {
+    const Skip skip = get_skip(data.data() + kSkipSize * b);
+    if (skip.count == 0 || skip.last >= ids_.size() ||
+        (b > 0 && skip.last <= table->skips.back().last)) {
+      return corrupt("bad skip entry");
+    }
+    table->max_tf = std::max(table->max_tf, skip.max_tf);
+    table->min_norm = std::min(table->min_norm, skip.min_norm);
+    table->skips.push_back(skip);
+    table->last_docs.push_back(ids_[skip.last]);
+  }
+  // The first block starts with its first document's local id.
+  const Skip &first = table->skips.front();
+  s = storage_->read(blob_, first.data,
+                     std::min<size_t>(first.length, kMaxVarintBytes),
+                     &data);
+  if (!s.is_ok()) return s;
+  bytes::Reader r(data);
+  uint64_t local;
+  if (!r.varint(&local) || local > first.last) return corrupt("bad block");
+  table->first_doc = ids_[local];
+
+  std::lock_guard guard(cache_mutex_);
+  if (skip_cache_.size() >= kMaxCachedTerms) skip_cache_.clear();
+  skip_cache_.emplace(info.postings, table);
+  *out = std::move(table);
+  return Status::ok();
+}
+
 // Postings of one term in a segment, read a block at a time. Positions in
-// the postings are local ids; doc() maps them to global ids.
+// the postings are local ids; doc() maps them to global ids. A cursor starts
+// on the list's first document without reading its block, which it decodes
+// only when it needs the block's postings: a cursor that advances past the
+// first block never reads it.
 class SegmentCursor final : public scoring::PostingCursor {
  public:
   SegmentCursor(std::shared_ptr<const Segment> segment, const TermInfo &info,
                 std::string *error)
       : segment_(std::move(segment)), error_(error) {
-    std::string table;
-    Status s = segment_->storage_->read(segment_->blob_, info.postings,
-                                        kSkipSize * info.blocks, &table);
+    Status s = segment_->skip_table(info, &table_);
     if (!s.is_ok()) {
       fail(s.message());
       return;
     }
-    for (uint32_t b = 0; b < info.blocks; b++) {
-      const Skip skip = get_skip(table.data() + kSkipSize * b);
-      if (skip.count == 0 || skip.last >= segment_->ids_.size() ||
-          (b > 0 && skip.last <= skips_.back().last)) {
-        fail("text index segment is corrupt: bad skip entry");
-        return;
-      }
-      max_tf_ = std::max(max_tf_, skip.max_tf);
-      min_norm_ = std::min(min_norm_, skip.min_norm);
-      skips_.push_back(skip);
-      last_docs_.push_back(segment_->ids_[skip.last]);
-    }
-    load(0);
+    doc_ = table_->first_doc;
   }
 
   scoring::DocId doc() const override { return doc_; }
 
   void next() override {
-    if (exhausted_) return;
+    if (exhausted_ || !decode()) return;
     if (++pos_ < docs_.size()) {
       doc_ = docs_[pos_];
       return;
@@ -539,33 +605,44 @@ class SegmentCursor final : public scoring::PostingCursor {
 
   void advance(scoring::DocId target) override {
     if (exhausted_ || doc_ >= target) return;
-    if (last_docs_[block_] < target) {
+    if (table_->last_docs[block_] < target) {
       load(first_block_from(block_ + 1, target));
-      if (exhausted_) return;
+    } else {
+      decode();
     }
+    if (exhausted_) return;
     while (docs_[pos_] < target) pos_++;
     doc_ = docs_[pos_];
   }
 
-  uint32_t tf() const override { return tfs_[pos_]; }
-  uint8_t norm() const override { return segment_->norms_[locals_[pos_]]; }
+  uint32_t tf() const override { return decode() ? tfs_[pos_] : 0; }
+  uint8_t norm() const override {
+    return decode() ? segment_->norms_[locals_[pos_]] : 0;
+  }
 
   bool block_info(scoring::DocId target, BlockInfo *out) const override {
+    if (table_ == nullptr) return false;
+    const std::vector<scoring::DocId> &last_docs = table_->last_docs;
     // Callers ask about targets at or after the current block, so the
     // search usually starts, and ends, there.
     const size_t from =
-        block_ > 0 && target > last_docs_[block_ - 1] ? block_ : 0;
+        block_ > 0 && target > last_docs[block_ - 1] ? block_ : 0;
     const size_t b = first_block_from(from, target);
-    if (b == skips_.size()) return false;
-    *out = BlockInfo{last_docs_[b], skips_[b].max_tf, skips_[b].min_norm};
+    if (b == last_docs.size()) return false;
+    const Skip &skip = table_->skips[b];
+    *out = BlockInfo{last_docs[b], skip.max_tf, skip.min_norm};
     return true;
   }
 
-  uint32_t max_tf() const override { return max_tf_; }
-  uint8_t min_norm() const override { return min_norm_; }
+  uint32_t max_tf() const override {
+    return table_ == nullptr ? 0 : table_->max_tf;
+  }
+  uint8_t min_norm() const override {
+    return table_ == nullptr ? 255 : table_->min_norm;
+  }
 
   bool positions(std::vector<uint32_t> *out) override {
-    if (exhausted_) return false;
+    if (exhausted_ || !decode()) return false;
     if (positions_block_ != block_ && !load_positions()) return false;
     out->insert(out->end(),
                 positions_.begin() + static_cast<std::ptrdiff_t>(starts_[pos_]),
@@ -575,10 +652,17 @@ class SegmentCursor final : public scoring::PostingCursor {
   }
 
  private:
+  // Decodes the current block if it is not yet. False if the cursor is
+  // exhausted or the block is corrupt.
+  bool decode() const {
+    if (!decoded_ && !exhausted_) load(block_);
+    return !exhausted_;
+  }
+
   // Reads and decodes the current block's positions, which only phrases
   // need, so scoring never reads them.
   bool load_positions() {
-    const Skip &skip = skips_[block_];
+    const Skip &skip = table_->skips[block_];
     std::string data;
     Status s = segment_->storage_->read(
         segment_->blob_, skip.data + skip.length, skip.pos_length, &data);
@@ -613,41 +697,45 @@ class SegmentCursor final : public scoring::PostingCursor {
 
   // The first block at or after from whose last document is >= target.
   size_t first_block_from(size_t from, scoring::DocId target) const {
-    if (from < last_docs_.size() && last_docs_[from] >= target) return from;
+    const std::vector<scoring::DocId> &last_docs = table_->last_docs;
+    if (from < last_docs.size() && last_docs[from] >= target) return from;
     auto it = std::lower_bound(
-        last_docs_.begin() + static_cast<std::ptrdiff_t>(from),
-        last_docs_.end(), target);
-    return static_cast<size_t>(it - last_docs_.begin());
+        last_docs.begin() + static_cast<std::ptrdiff_t>(from), last_docs.end(),
+        target);
+    return static_cast<size_t>(it - last_docs.begin());
   }
 
-  void exhaust() {
+  void exhaust() const {
     exhausted_ = true;
     doc_ = scoring::kNoMoreDocs;
   }
 
-  void fail(const std::string &message) {
+  void fail(const std::string &message) const {
     if (error_ != nullptr && error_->empty()) *error_ = message;
     exhaust();
   }
 
-  void load(size_t b) {
-    if (b >= skips_.size()) {
+  // Decodes block b and moves to its first document. Const because tf()
+  // and norm() decode the first block on demand; the block state is
+  // mutable.
+  void load(size_t b) const {
+    const std::vector<Skip> &skips = table_->skips;
+    if (b >= skips.size()) {
       exhaust();
       return;
     }
-    const Skip &skip = skips_[b];
-    std::string data;
-    Status s =
-        segment_->storage_->read(segment_->blob_, skip.data, skip.length, &data);
+    const Skip &skip = skips[b];
+    Status s = segment_->storage_->read(segment_->blob_, skip.data,
+                                        skip.length, &data_);
     if (!s.is_ok()) {
       fail(s.message());
       return;
     }
-    bytes::Reader r(data);
+    bytes::Reader r(data_);
     locals_.clear();
     docs_.clear();
     tfs_.clear();
-    uint64_t local = b == 0 ? 0 : skips_[b - 1].last;
+    uint64_t local = b == 0 ? 0 : skips[b - 1].last;
     for (size_t i = 0; i < skip.count; i++) {
       uint64_t delta;
       uint64_t tf;
@@ -673,23 +761,24 @@ class SegmentCursor final : public scoring::PostingCursor {
     block_ = b;
     pos_ = 0;
     doc_ = docs_[0];
+    decoded_ = true;
   }
 
   std::shared_ptr<const Segment> segment_;
   std::string *error_;
-  std::vector<Skip> skips_;
-  // Global id of each block's last document.
-  std::vector<scoring::DocId> last_docs_;
-  uint32_t max_tf_ = 0;
-  uint8_t min_norm_ = 255;
-  size_t block_ = 0;
-  std::vector<uint32_t> locals_;
+  std::shared_ptr<const Segment::SkipTable> table_;
+  // The current block and position. Mutable: decode() fills them from a
+  // const call.
+  mutable size_t block_ = 0;
+  mutable bool decoded_ = false;
+  mutable std::string data_;  // the block's bytes, reused between blocks
+  mutable std::vector<uint32_t> locals_;
   // Global ids of the current block's documents.
-  std::vector<scoring::DocId> docs_;
-  std::vector<uint32_t> tfs_;
-  size_t pos_ = 0;
-  scoring::DocId doc_ = scoring::kNoMoreDocs;
-  bool exhausted_ = false;
+  mutable std::vector<scoring::DocId> docs_;
+  mutable std::vector<uint32_t> tfs_;
+  mutable size_t pos_ = 0;
+  mutable scoring::DocId doc_ = scoring::kNoMoreDocs;
+  mutable bool exhausted_ = false;
   // The positions of block positions_block_, and where each document's
   // start.
   size_t positions_block_ = std::numeric_limits<size_t>::max();

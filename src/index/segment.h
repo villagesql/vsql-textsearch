@@ -48,8 +48,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -153,6 +156,15 @@ class Segment : public std::enable_shared_from_this<Segment> {
   // The local id of the first document >= doc (docs() if none).
   size_t lower_local(DocId doc) const;
   Status read_string(uint64_t offsets, size_t local, std::string *out) const;
+  Status lookup_uncached(std::string_view term, bool *found,
+                         TermInfo *info) const;
+
+  // A term's skip table, decoded and checked, with what a cursor needs
+  // before it reads a block. Defined in segment.cc.
+  struct SkipTable;
+  // The skip table of the postings at info.postings, read once.
+  Status skip_table(const TermInfo &info,
+                    std::shared_ptr<const SkipTable> *out) const;
 
   Storage *storage_ = nullptr;
   BlobId blob_ = 0;
@@ -168,6 +180,17 @@ class Segment : public std::enable_shared_from_this<Segment> {
   uint64_t live_length_ = 0;
   // (term, dictionary offset) of every kSparseEvery-th entry.
   std::vector<std::pair<std::string, uint64_t>> sparse_;
+
+  // Segments never change, so what scans read from the dictionary and the
+  // skip tables is kept. Each cache is cleared when it reaches
+  // kMaxCachedTerms entries.
+  static constexpr size_t kMaxCachedTerms = 100000;
+  mutable std::mutex cache_mutex_;
+  // nullopt: the term is not in the segment.
+  mutable std::unordered_map<std::string, std::optional<TermInfo>>
+      term_cache_;
+  mutable std::unordered_map<uint64_t, std::shared_ptr<const SkipTable>>
+      skip_cache_;
 };
 
 }  // namespace vts::index

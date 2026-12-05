@@ -196,20 +196,23 @@ TEST(SegmentTest, DictionaryFindsEveryTermAndNoOther) {
   const Fixture f = random_fixture(rng, 3000, 700, 5);
   MemoryStorage storage;
   const auto segment = store(&storage, f);
-  for (const std::string &term : f.vocabulary) {
-    bool found = true;
-    TermInfo info;
-    ok(segment->lookup(term, &found, &info));
-    const auto it = f.postings.find(term);
-    ASSERT_EQ(found, it != f.postings.end()) << term;
-    if (found) EXPECT_EQ(info.doc_freq, it->second.size()) << term;
-  }
-  for (const char *absent : {"", "a", "t0", "t1000005", "t099999", "zzz",
-                             "t100000a", "t10000"}) {
-    bool found = true;
-    TermInfo info;
-    ok(segment->lookup(absent, &found, &info));
-    EXPECT_FALSE(found) << absent;
+  // The second pass answers from the segment's lookup cache.
+  for (int pass = 0; pass < 2; pass++) {
+    for (const std::string &term : f.vocabulary) {
+      bool found = true;
+      TermInfo info;
+      ok(segment->lookup(term, &found, &info));
+      const auto it = f.postings.find(term);
+      ASSERT_EQ(found, it != f.postings.end()) << term;
+      if (found) EXPECT_EQ(info.doc_freq, it->second.size()) << term;
+    }
+    for (const char *absent : {"", "a", "t0", "t1000005", "t099999", "zzz",
+                               "t100000a", "t10000"}) {
+      bool found = true;
+      TermInfo info;
+      ok(segment->lookup(absent, &found, &info));
+      EXPECT_FALSE(found) << absent;
+    }
   }
 }
 
