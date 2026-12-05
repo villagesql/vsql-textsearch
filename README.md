@@ -114,8 +114,8 @@ PostgreSQL's tsquery operators: `a & b`, `a | b`, `!a`, grouping, `a b`
 indexed text. The filter narrows what the ranked query finds; it does not
 add rows the ranked query does not find.
 
-The index decides the whole filter from its postings, before scoring,
-without reading any document: a phrase or word distance from the positions
+The index decides the whole filter from its postings, for each document
+whose score would enter the results, without reading any document: a phrase or word distance from the positions
 of its words, which the memtable and the segments keep. Scoring never reads
 positions. `bm25_status()` counts the documents a filter considered
 (`filter.candidates`) and those it rejected (`filter.rejected_by_postings`).

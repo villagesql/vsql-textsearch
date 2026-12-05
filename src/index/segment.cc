@@ -313,6 +313,11 @@ bool Segment::contains(DocId doc) const {
   return i < ids_.size() && ids_[i] == doc;
 }
 
+const DocMeta *Segment::find_meta(DocId doc) const {
+  const size_t i = lower_local(doc);
+  return i < ids_.size() && ids_[i] == doc ? &metas_[i] : nullptr;
+}
+
 size_t Segment::local(DocId doc) const { return lower_local(doc); }
 
 Status Segment::set_del_trx(DocId doc, TrxId trx) {

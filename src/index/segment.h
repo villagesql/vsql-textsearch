@@ -106,6 +106,8 @@ class Segment : public std::enable_shared_from_this<Segment> {
   DocId last() const { return ids_.back(); }
   uint64_t docs() const { return ids_.size(); }
   bool contains(DocId doc) const;
+  // doc's state, or nullptr if doc is not in the segment.
+  const DocMeta *find_meta(DocId doc) const;
 
   // doc must be in the segment.
   const DocMeta &meta(DocId doc) const { return metas_[local(doc)]; }

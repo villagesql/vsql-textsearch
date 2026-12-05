@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -98,7 +99,8 @@ Status Scan::refill() {
 
   // Visibility reads each document's current state. Skipping what earlier
   // batches returned makes each batch the next best hits: the scores are
-  // fixed for the whole scan. The filter is decided before scoring.
+  // fixed for the whole scan. The filter is decided only for documents whose
+  // score would enter the batch.
   {
     std::shared_lock lock(index_->mutex_);
     const scoring::DocFilter accept = [&](DocId doc) {
@@ -310,8 +312,13 @@ const DocMeta *TextIndex::meta(DocId doc) const {
     const DocId i = doc - mem_base_;
     return i < mem_docs_.size() ? &mem_docs_[i].meta : nullptr;
   }
-  const Segment *segment = segment_of(doc);
-  return segment == nullptr ? nullptr : &segment->meta(doc);
+  auto it = std::upper_bound(
+      segments_.begin(), segments_.end(), doc,
+      [](DocId d, const std::shared_ptr<Segment> &s) {
+        return d < s->first();
+      });
+  if (it == segments_.begin()) return nullptr;
+  return (*std::prev(it))->find_meta(doc);
 }
 
 template <typename Pred>
@@ -775,6 +782,10 @@ Status TextIndex::term_sources_locked(std::string_view term,
   if (it != term_ids_.end()) {
     const TermState &state = terms_[it->second];
     *df += state.live_doc_freq;
+    if (!with_positions) {
+      if (state.live_doc_freq > 0) out->memtable = scan_postings_locked(state);
+      return Status::ok();
+    }
     std::vector<scoring::Posting> postings;
     std::vector<std::vector<uint32_t>> positions;
     postings.reserve(state.live_doc_freq);
@@ -790,14 +801,30 @@ Status TextIndex::term_sources_locked(std::string_view term,
       }
     }
     if (!postings.empty()) {
-      out->memtable =
-          with_positions
-              ? std::make_unique<scoring::MemoryPostings>(std::move(postings),
-                                                          std::move(positions))
-              : std::make_unique<scoring::MemoryPostings>(std::move(postings));
+      out->memtable = std::make_shared<const scoring::MemoryPostings>(
+          std::move(postings), std::move(positions));
     }
   }
   return Status::ok();
+}
+
+std::shared_ptr<const scoring::MemoryPostings> TextIndex::scan_postings_locked(
+    const TermState &state) const {
+  std::lock_guard guard(scan_postings_mutex_);
+  if (state.scan_postings != nullptr &&
+      state.scan_postings->size() == state.postings.size()) {
+    return state.scan_postings;
+  }
+  std::vector<scoring::Posting> postings;
+  postings.reserve(state.postings.size());
+  for (const TermState::Entry &e : state.postings) {
+    const DocMeta &m = mem_docs_[e.doc - mem_base_].meta;
+    postings.push_back(
+        scoring::Posting{e.doc, e.tf, scoring::encode_length(m.length)});
+  }
+  state.scan_postings =
+      std::make_shared<const scoring::MemoryPostings>(std::move(postings));
+  return state.scan_postings;
 }
 
 Status TextIndex::filter_leaf_locked(const std::string &term, bool prefix,

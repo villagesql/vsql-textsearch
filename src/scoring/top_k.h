@@ -44,7 +44,9 @@ struct ScoringTerm {
 };
 
 // Decides whether a document may be returned (live, visible to the reader).
-// A rejected document is skipped before it is scored.
+// Block-Max WAND asks only about a scored document that would enter the
+// current top k; top_k_exhaustive asks about every document before scoring
+// it.
 using DocFilter = std::function<bool(DocId)>;
 
 struct TopKStats {

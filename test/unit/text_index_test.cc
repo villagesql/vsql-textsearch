@@ -257,6 +257,23 @@ TEST_P(TextIndexTest, DocumentsWithoutTermsCountInStatistics) {
   EXPECT_EQ(index_->stats().doc_count, 2u);
 }
 
+// The memtable's postings are kept between scans; a scan after an insert
+// or a purge sees the change.
+TEST_P(TextIndexTest, ScansSeeChangesAfterEarlierScans) {
+  commit_insert("a", "fox");
+  EXPECT_EQ(pks_now("fox"), Pks{"a"});
+  commit_insert("b", "fox");
+  EXPECT_EQ(pks_now("fox"), (Pks{"a", "b"}));
+  const TrxId t = oracle_.begin();
+  ok(index_->mark_delete("b", t, true));
+  oracle_.end(t);
+  EXPECT_EQ(pks_now("fox"), Pks{"a"});
+  ok(index_->purge("b", t));
+  EXPECT_EQ(pks_now("fox"), Pks{"a"});
+  commit_insert("c", "fox");
+  EXPECT_EQ(pks_now("fox"), (Pks{"a", "c"}));
+}
+
 TEST_P(TextIndexTest, DeleteHidesTheRowOnceCommitted) {
   const TrxId a = commit_insert("a", "red fox");
   const auto before = oracle_.read_view();

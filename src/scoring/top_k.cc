@@ -50,6 +50,11 @@ class TopK {
                              : heap_.front().score;
   }
 
+  // Whether offer(d) would keep d.
+  bool would_enter(const ScoredDoc &d) const {
+    return heap_.size() < k_ || ranks_before(d, heap_.front());
+  }
+
   void offer(const ScoredDoc &d) {
     if (heap_.size() < k_) {
       heap_.push_back(d);
@@ -182,15 +187,16 @@ std::vector<ScoredDoc> top_k_block_max_wand(
 
     if (may_beat(block_bound, threshold)) {
       if (cursors[0].doc == pivot_doc) {
-        // Every cursor up to the pivot is on pivot_doc: score it.
-        if (!accept || accept(pivot_doc)) {
-          for (size_t i = 0; i <= pivot; i++) {
-            const PostingCursor &p = *cursors[i].postings;
-            sum.add(cursors[i].index,
-                    cursors[i].scorer->score(p.tf(), p.norm()));
-          }
-          s.docs_scored++;
-          top.offer(ScoredDoc{pivot_doc, sum.take()});
+        // Every cursor up to the pivot is on pivot_doc: score it, and ask
+        // the filter only if the score would enter the top k.
+        for (size_t i = 0; i <= pivot; i++) {
+          const PostingCursor &p = *cursors[i].postings;
+          sum.add(cursors[i].index, cursors[i].scorer->score(p.tf(), p.norm()));
+        }
+        s.docs_scored++;
+        const ScoredDoc d{pivot_doc, sum.take()};
+        if (top.would_enter(d) && (!accept || accept(pivot_doc))) {
+          top.offer(d);
         }
         for (size_t i = 0; i <= pivot; i++) cursors[i].postings->next();
         restore_order(cursors, 0, pivot);
