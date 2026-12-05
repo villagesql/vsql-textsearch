@@ -50,6 +50,11 @@ class TopK {
                              : heap_.front().score;
   }
 
+  // Whether offer(d) would keep d.
+  bool would_enter(const ScoredDoc &d) const {
+    return heap_.size() < k_ || ranks_before(d, heap_.front());
+  }
+
   void offer(const ScoredDoc &d) {
     if (heap_.size() < k_) {
       heap_.push_back(d);
@@ -98,7 +103,31 @@ struct Cursor {
   const TermScorer *scorer;
   double bound;  // highest score this term gives any document
   size_t index;  // position in the caller's term list
+  DocId doc;     // postings->doc(), refreshed after each move
 };
+
+bool cursor_before(const Cursor &a, const Cursor &b) {
+  return a.doc < b.doc || (a.doc == b.doc && a.index < b.index);
+}
+
+// Moves cursors[i], whose document has only grown, to its place among the
+// cursors after it, which are in order.
+void sink(std::vector<Cursor> &cursors, size_t i) {
+  cursors[i].doc = cursors[i].postings->doc();
+  while (i + 1 < cursors.size() && cursor_before(cursors[i + 1], cursors[i])) {
+    std::swap(cursors[i], cursors[i + 1]);
+    i++;
+  }
+}
+
+// Restores the order after cursors[first..last] have moved, and drops the
+// exhausted ones, which sort last.
+void restore_order(std::vector<Cursor> &cursors, size_t first, size_t last) {
+  for (size_t i = last + 1; i-- > first;) sink(cursors, i);
+  while (!cursors.empty() && cursors.back().doc == kNoMoreDocs) {
+    cursors.pop_back();
+  }
+}
 
 }  // namespace
 
@@ -115,23 +144,15 @@ std::vector<ScoredDoc> top_k_block_max_wand(
     if (p->doc() == kNoMoreDocs) continue;
     cursors.push_back(Cursor{
         p, terms[i].scorer, terms[i].scorer->score(p->max_tf(), p->min_norm()),
-        i});
+        i, p->doc()});
   }
+  std::sort(cursors.begin(), cursors.end(), cursor_before);
 
   TopK top(k);
   ScoreSum sum(terms.size());
-  while (true) {
-    std::erase_if(cursors, [](const Cursor &c) {
-      return c.postings->doc() == kNoMoreDocs;
-    });
-    if (cursors.empty()) break;
-    std::sort(cursors.begin(), cursors.end(),
-              [](const Cursor &a, const Cursor &b) {
-                const DocId da = a.postings->doc();
-                const DocId db = b.postings->doc();
-                return da < db || (da == db && a.index < b.index);
-              });
-
+  // cursors is in document order, holds no exhausted cursor, and is put
+  // back in order after every move.
+  while (!cursors.empty()) {
     // Pivot: the first document whose terms' whole-list bounds together
     // could beat the threshold. Every document before it contains only
     // terms from cursors[0..pivot), whose bounds cannot.
@@ -146,9 +167,8 @@ std::vector<ScoredDoc> top_k_block_max_wand(
       }
     }
     if (pivot == cursors.size()) break;
-    const DocId pivot_doc = cursors[pivot].postings->doc();
-    while (pivot + 1 < cursors.size() &&
-           cursors[pivot + 1].postings->doc() == pivot_doc) {
+    const DocId pivot_doc = cursors[pivot].doc;
+    while (pivot + 1 < cursors.size() && cursors[pivot + 1].doc == pivot_doc) {
       pivot++;
     }
 
@@ -156,9 +176,8 @@ std::vector<ScoredDoc> top_k_block_max_wand(
     // the documents after it. Until the first of those blocks ends, no
     // document can score more than the sum of their maximums.
     double block_bound = 0.0;
-    DocId next_doc = pivot + 1 < cursors.size()
-                         ? cursors[pivot + 1].postings->doc()
-                         : kNoMoreDocs;
+    DocId next_doc =
+        pivot + 1 < cursors.size() ? cursors[pivot + 1].doc : kNoMoreDocs;
     for (size_t i = 0; i <= pivot; i++) {
       PostingCursor::BlockInfo block;
       if (!cursors[i].postings->block_info(pivot_doc, &block)) continue;
@@ -167,29 +186,32 @@ std::vector<ScoredDoc> top_k_block_max_wand(
     }
 
     if (may_beat(block_bound, threshold)) {
-      if (cursors[0].postings->doc() == pivot_doc) {
-        // Every cursor up to the pivot is on pivot_doc: score it.
-        if (!accept || accept(pivot_doc)) {
-          for (size_t i = 0; i <= pivot; i++) {
-            const PostingCursor &p = *cursors[i].postings;
-            sum.add(cursors[i].index,
-                    cursors[i].scorer->score(p.tf(), p.norm()));
-          }
-          s.docs_scored++;
-          top.offer(ScoredDoc{pivot_doc, sum.take()});
+      if (cursors[0].doc == pivot_doc) {
+        // Every cursor up to the pivot is on pivot_doc: score it, and ask
+        // the filter only if the score would enter the top k.
+        for (size_t i = 0; i <= pivot; i++) {
+          const PostingCursor &p = *cursors[i].postings;
+          sum.add(cursors[i].index, cursors[i].scorer->score(p.tf(), p.norm()));
+        }
+        s.docs_scored++;
+        const ScoredDoc d{pivot_doc, sum.take()};
+        if (top.would_enter(d) && (!accept || accept(pivot_doc))) {
+          top.offer(d);
         }
         for (size_t i = 0; i <= pivot; i++) cursors[i].postings->next();
+        restore_order(cursors, 0, pivot);
       } else {
         // Bring a cursor that is behind up to the pivot: the one with the
         // highest bound, which skips the most.
         size_t best = 0;
         for (size_t i = 1; i < pivot; i++) {
-          if (cursors[i].postings->doc() < pivot_doc &&
+          if (cursors[i].doc < pivot_doc &&
               cursors[i].bound > cursors[best].bound) {
             best = i;
           }
         }
         cursors[best].postings->advance(pivot_doc);
+        restore_order(cursors, best, best);
       }
     } else {
       // Nothing before next_doc can beat the threshold.
@@ -200,6 +222,7 @@ std::vector<ScoredDoc> top_k_block_max_wand(
         if (cursors[i].bound > cursors[best].bound) best = i;
       }
       cursors[best].postings->advance(next_doc);
+      restore_order(cursors, best, best);
     }
   }
   return top.take();

@@ -276,6 +276,39 @@ TEST(SegmentTest, AdvanceAndBlockInfoAgreeWithThePostings) {
   }
 }
 
+// block_info answers for any target, also one before the cursor's block.
+TEST(SegmentTest, BlockInfoBehindTheCursor) {
+  std::mt19937 rng(12);
+  const Fixture f = random_fixture(rng, 3000, 6, 10);
+  MemoryStorage storage;
+  const auto segment = store(&storage, f);
+  for (const auto &[term, expected] : f.postings) {
+    std::string error;
+    auto c = cursor_for(*segment, term, &error);
+    for (size_t i = 0; i < expected.size(); i += 1 + rng() % 300) {
+      c->advance(expected[i].first);
+      ASSERT_EQ(c->doc(), expected[i].first);
+      const DocId target = rng() % (expected[i].first + 1);
+      const auto it = std::lower_bound(
+          expected.begin(), expected.end(), target,
+          [](const auto &p, DocId t) { return p.first < t; });
+      scoring::PostingCursor::BlockInfo block;
+      ASSERT_TRUE(c->block_info(target, &block));
+      EXPECT_GE(block.last_doc, it->first);
+      EXPECT_GE(block.max_tf, it->second);
+      // A cursor at the start of the list gives the same block.
+      auto fresh = cursor_for(*segment, term, &error);
+      scoring::PostingCursor::BlockInfo expected_block;
+      ASSERT_TRUE(fresh->block_info(target, &expected_block));
+      EXPECT_EQ(block.last_doc, expected_block.last_doc);
+      EXPECT_EQ(block.max_tf, expected_block.max_tf);
+      EXPECT_EQ(block.min_norm, expected_block.min_norm);
+      EXPECT_EQ(c->doc(), expected[i].first);
+    }
+    EXPECT_EQ(error, "");
+  }
+}
+
 // Block-Max WAND over segment cursors returns what scoring every document
 // of in-memory postings returns.
 TEST(SegmentTest, TopKOverSegmentsMatchesExhaustiveScoring) {

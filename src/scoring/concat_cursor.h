@@ -31,7 +31,7 @@ class ConcatCursor final : public PostingCursor {
  public:
   explicit ConcatCursor(std::vector<std::unique_ptr<PostingCursor>> parts);
 
-  DocId doc() const override;
+  DocId doc() const override { return doc_; }
   void next() override;
   void advance(DocId target) override;
   uint32_t tf() const override { return parts_[current_]->tf(); }
@@ -41,11 +41,12 @@ class ConcatCursor final : public PostingCursor {
   uint8_t min_norm() const override { return min_norm_; }
 
  private:
-  // Moves past exhausted parts.
+  // Moves past exhausted parts and sets doc_.
   void settle();
 
   std::vector<std::unique_ptr<PostingCursor>> parts_;
   size_t current_ = 0;
+  DocId doc_ = kNoMoreDocs;
   uint32_t max_tf_ = 0;
   uint8_t min_norm_ = 255;
 };

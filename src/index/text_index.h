@@ -60,6 +60,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <shared_mutex>
 #include <string>
@@ -148,7 +149,7 @@ class Scan {
   // Where one query term's postings are.
   struct TermSources {
     std::vector<std::pair<std::shared_ptr<const Segment>, TermInfo>> segments;
-    std::unique_ptr<scoring::MemoryPostings> memtable;
+    std::shared_ptr<const scoring::MemoryPostings> memtable;
   };
 
   // The filter, compiled. A leaf is a term or a prefix, with the postings
@@ -304,7 +305,16 @@ class TextIndex {
     std::vector<Entry> postings;  // ascending doc, dead docs included
     std::vector<uint32_t> positions;
     uint64_t live_doc_freq = 0;
+    // The postings as scans score them, dead documents included (a scan's
+    // visibility filter drops them), built by the first scan that needs
+    // them. Postings are only appended, so it is current while its size
+    // equals postings.size(). Guarded by scan_postings_mutex_.
+    mutable std::shared_ptr<const scoring::MemoryPostings> scan_postings;
   };
+
+  // state's scan postings, built if they are missing or out of date.
+  std::shared_ptr<const scoring::MemoryPostings> scan_postings_locked(
+      const TermState &state) const;
 
   TextIndex(const analysis::Analyzer *analyzer, const IndexOptions &options,
             Storage *storage, const TrxOracle *oracle)
@@ -347,6 +357,8 @@ class TextIndex {
   const TrxOracle *oracle_;
 
   mutable std::shared_mutex mutex_;
+  // Taken under a shared mutex_ to fill TermState::scan_postings.
+  mutable std::mutex scan_postings_mutex_;
   Manifest manifest_;
   // Ascending by id range; segments_[i] is manifest_.segments[i].
   std::vector<std::shared_ptr<Segment>> segments_;
