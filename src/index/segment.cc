@@ -264,9 +264,21 @@ Status Segment::open(Storage *storage, BlobId blob, DocId first, DocId last,
     return corrupt("bad section offsets");
   }
 
+  // The document state, the ids and the key offsets are contiguous.
   std::string state;
-  s = storage->read(blob, seg->meta_offset_, n * (kMetaSize + 4 + 8), &state);
+  s = storage->read(blob, seg->meta_offset_,
+                    n * (kMetaSize + 4 + 8) + 8 * (n + 1), &state);
   if (!s.is_ok()) return s;
+  const char *key_table = state.data() + n * (kMetaSize + 4 + 8);
+  seg->key_offsets_.resize(n + 1);
+  for (uint64_t i = 0; i <= n; i++) {
+    seg->key_offsets_[i] = bytes::get_u64(key_table + 8 * i);
+  }
+  if (seg->key_offsets_[0] != seg->pk_offsets_ + 8 * (n + 1) ||
+      seg->key_offsets_[n] > seg->dict_offset_ ||
+      !std::is_sorted(seg->key_offsets_.begin(), seg->key_offsets_.end())) {
+    return corrupt("bad key offsets");
+  }
   seg->ids_.resize(n);
   seg->metas_.resize(n);
   seg->norms_.resize(n);
@@ -353,39 +365,25 @@ Status Segment::kill(DocId doc) {
   return Status::ok();
 }
 
-Status Segment::read_string(uint64_t offsets, size_t i,
-                            std::string *out) const {
-  std::string range;
-  Status s = storage_->read(blob_, offsets + 8 * i, 16, &range);
-  if (!s.is_ok()) return s;
-  const uint64_t from = bytes::get_u64(range.data());
-  const uint64_t to = bytes::get_u64(range.data() + 8);
-  if (to < from) return corrupt("bad string offsets");
-  return storage_->read(blob_, from, to - from, out);
+Status Segment::read_key(size_t i, std::string *pk) const {
+  return storage_->read(blob_, key_offsets_[i],
+                        key_offsets_[i + 1] - key_offsets_[i], pk);
 }
 
 Status Segment::read_pk(DocId doc, std::string *pk) const {
-  return read_string(pk_offsets_, local(doc), pk);
+  return read_key(local(doc), pk);
 }
 
 Status Segment::for_each_live(
     analysis::FunctionRef<void(DocId, std::string_view)> visit) const {
   const uint64_t n = ids_.size();
-  std::string table;
-  Status s = storage_->read(blob_, pk_offsets_, 8 * (n + 1), &table);
-  if (!s.is_ok()) return s;
-  const uint64_t first = bytes::get_u64(table.data());
-  const uint64_t last = bytes::get_u64(table.data() + 8 * n);
-  if (last < first) return corrupt("bad key offsets");
+  const uint64_t first = key_offsets_[0];
   std::string keys;
-  s = storage_->read(blob_, first, last - first, &keys);
+  Status s = storage_->read(blob_, first, key_offsets_[n] - first, &keys);
   if (!s.is_ok()) return s;
   for (uint64_t i = 0; i < n; i++) {
-    const uint64_t from = bytes::get_u64(table.data() + 8 * i);
-    const uint64_t to = bytes::get_u64(table.data() + 8 * (i + 1));
-    if (from < first || to < from || to > last) {
-      return corrupt("bad key offsets");
-    }
+    const uint64_t from = key_offsets_[i];
+    const uint64_t to = key_offsets_[i + 1];
     if (metas_[i].dead) continue;
     visit(ids_[i], std::string_view(keys).substr(from - first, to - from));
   }
@@ -428,7 +426,7 @@ Status Segment::export_live(const std::vector<DocMeta> &metas,
     SegmentDoc d;
     d.id = ids_[i];
     d.meta = metas[i];
-    s = read_string(pk_offsets_, i, &d.pk);
+    s = read_key(i, &d.pk);
     if (!s.is_ok()) return s;
     d.terms = std::move(terms[i]);
     out->push_back(std::move(d));

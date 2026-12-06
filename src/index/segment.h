@@ -163,7 +163,7 @@ class Segment : public std::enable_shared_from_this<Segment> {
   size_t local(DocId doc) const;
   // The local id of the first document >= doc (docs() if none).
   size_t lower_local(DocId doc) const;
-  Status read_string(uint64_t offsets, size_t local, std::string *out) const;
+  Status read_key(size_t local, std::string *pk) const;
   Status lookup_uncached(std::string_view term, bool *found,
                          TermInfo *info) const;
 
@@ -184,6 +184,9 @@ class Segment : public std::enable_shared_from_this<Segment> {
   std::vector<DocId> ids_;      // immutable after open
   std::vector<DocMeta> metas_;
   std::vector<uint8_t> norms_;  // immutable after open
+  // Where each document's key starts in the blob, and where the last ends
+  // (docs() + 1 entries). Immutable after open.
+  std::vector<uint64_t> key_offsets_;
   uint64_t live_docs_ = 0;
   uint64_t live_length_ = 0;
   // (term, dictionary offset) of every kSparseEvery-th entry.

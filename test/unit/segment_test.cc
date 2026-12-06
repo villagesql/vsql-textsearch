@@ -523,6 +523,22 @@ TEST(SegmentTest, OpenRejectsCorruptSegments) {
   std::string bad_flags = good;
   bad_flags[88] = 0x40; // first document's flags
   EXPECT_FALSE(try_open(bad_flags, 0, 99, 100).is_ok());
+  // Key offsets: the first does not follow the table, a pair is out of
+  // order, the last passes the dictionary.
+  const uint64_t keys_at = 88 + 100 * (17 + 4 + 8);
+  auto set_key_offset = [&](size_t i, uint64_t v) {
+    std::string bytes = good;
+    for (int b = 0; b < 8; b++) bytes[keys_at + 8 * i + b] = char(v >> (8 * b));
+    return bytes;
+  };
+  auto key_offset = [&](size_t i) {
+    uint64_t v = 0;
+    for (int b = 7; b >= 0; b--) v = v << 8 | uint8_t(good[keys_at + 8 * i + b]);
+    return v;
+  };
+  EXPECT_FALSE(try_open(set_key_offset(0, key_offset(0) + 1), 0, 99, 100).is_ok());
+  EXPECT_FALSE(try_open(set_key_offset(5, key_offset(4) - 1), 0, 99, 100).is_ok());
+  EXPECT_FALSE(try_open(set_key_offset(100, good.size()), 0, 99, 100).is_ok());
   // Document ids out of order.
   std::vector<SegmentDoc> swapped = f.docs;
   std::swap(swapped[3].id, swapped[4].id);
