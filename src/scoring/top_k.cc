@@ -113,11 +113,14 @@ bool cursor_before(const Cursor &a, const Cursor &b) {
 // Moves cursors[i], whose document has only grown, to its place among the
 // cursors after it, which are in order.
 void sink(std::vector<Cursor> &cursors, size_t i) {
-  cursors[i].doc = cursors[i].postings->doc();
-  while (i + 1 < cursors.size() && cursor_before(cursors[i + 1], cursors[i])) {
-    std::swap(cursors[i], cursors[i + 1]);
+  Cursor moved = cursors[i];
+  moved.doc = moved.postings->doc();
+  // Shift the cursors it passes one place back, then write it once.
+  while (i + 1 < cursors.size() && cursor_before(cursors[i + 1], moved)) {
+    cursors[i] = cursors[i + 1];
     i++;
   }
+  cursors[i] = moved;
 }
 
 // Restores the order after cursors[first..last] have moved, and drops the

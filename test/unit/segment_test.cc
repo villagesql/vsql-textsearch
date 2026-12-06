@@ -196,21 +196,78 @@ TEST(SegmentTest, DictionaryFindsEveryTermAndNoOther) {
   const Fixture f = random_fixture(rng, 3000, 700, 5);
   MemoryStorage storage;
   const auto segment = store(&storage, f);
-  for (const std::string &term : f.vocabulary) {
-    bool found = true;
-    TermInfo info;
-    ok(segment->lookup(term, &found, &info));
-    const auto it = f.postings.find(term);
-    ASSERT_EQ(found, it != f.postings.end()) << term;
-    if (found) EXPECT_EQ(info.doc_freq, it->second.size()) << term;
+  // The second pass answers from the segment's lookup cache.
+  for (int pass = 0; pass < 2; pass++) {
+    for (const std::string &term : f.vocabulary) {
+      bool found = true;
+      TermInfo info;
+      ok(segment->lookup(term, &found, &info));
+      const auto it = f.postings.find(term);
+      ASSERT_EQ(found, it != f.postings.end()) << term;
+      if (found) EXPECT_EQ(info.doc_freq, it->second.size()) << term;
+    }
+    for (const char *absent : {"", "a", "t0", "t1000005", "t099999", "zzz",
+                               "t100000a", "t10000"}) {
+      bool found = true;
+      TermInfo info;
+      ok(segment->lookup(absent, &found, &info));
+      EXPECT_FALSE(found) << absent;
+    }
   }
-  for (const char *absent : {"", "a", "t0", "t1000005", "t099999", "zzz",
-                             "t100000a", "t10000"}) {
-    bool found = true;
-    TermInfo info;
-    ok(segment->lookup(absent, &found, &info));
-    EXPECT_FALSE(found) << absent;
+}
+
+TEST(SegmentTest, CachesStayWithinTheirBudget) {
+  std::mt19937 rng(21);
+  const Fixture f = random_fixture(rng, 3000, 700, 5);
+  MemoryStorage storage;
+  const auto segment = store(&storage, f);
+  const size_t budget = 8 << 10;
+  segment->set_cache_budget(budget);
+  size_t largest = 0;
+  // Terms and misses, each looked up and read through a cursor several
+  // times, which fills and clears the caches many times over.
+  for (int pass = 0; pass < 3; pass++) {
+    for (const std::string &term : f.vocabulary) {
+      bool found = false;
+      TermInfo info;
+      ok(segment->lookup(term, &found, &info));
+      const auto it = f.postings.find(term);
+      ASSERT_EQ(found, it != f.postings.end()) << term;
+      if (found) {
+        std::string error;
+        auto c = segment->cursor(info, &error);
+        for (const auto &[doc, tf] : it->second) {
+          ASSERT_EQ(c->doc(), doc) << term;
+          EXPECT_EQ(c->tf(), tf);
+          c->next();
+        }
+        EXPECT_EQ(c->doc(), scoring::kNoMoreDocs);
+        EXPECT_EQ(error, "");
+      }
+      ok(segment->lookup("absent" + term, &found, &info));
+      EXPECT_FALSE(found);
+      largest = std::max(largest, segment->cache_bytes());
+    }
   }
+  EXPECT_LE(largest, budget);
+  EXPECT_GT(largest, 0u);
+
+  // A budget too small for any entry leaves the caches as they are, and
+  // lookups and cursors still work.
+  segment->set_cache_budget(1);
+  const size_t before = segment->cache_bytes();
+  const auto &[term, expected] = *f.postings.begin();
+  bool found = false;
+  TermInfo info;
+  ok(segment->lookup("absent", &found, &info));
+  EXPECT_FALSE(found);
+  ok(segment->lookup("t" + term, &found, &info));
+  ok(segment->lookup(term, &found, &info));
+  ASSERT_TRUE(found);
+  std::string error;
+  auto c = segment->cursor(info, &error);
+  EXPECT_EQ(c->doc(), expected.front().first);
+  EXPECT_EQ(segment->cache_bytes(), before);
 }
 
 TEST(SegmentTest, CursorsReturnThePostings) {
