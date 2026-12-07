@@ -1,17 +1,13 @@
 # A bulk load into a bm25 index with MTR's default redo log
 # (innodb-redo-log-capacity=10M). Spills and merges write their segments in
 # the extension's own mini-transactions, many of them in one insert, so the
-# redo log fills and frees several times during the load. It passes with and
-# without the fix for villagesql-server#1685 (extension mini-transactions not
-# waiting for free redo space); it does not reproduce that issue.
+# redo log fills and frees several times during the load. Without
+# villagesql-server#1685's fix (extension mini-transactions waiting for free
+# redo space) the load hangs in about half the runs on Linux.
 #
 # 8000 generated documents of 150 words (about 1 KB each), memtable_docs =
 # 500 and segments_per_level = 4: level-1 merges at 2000 documents and a
 # level-2 merge at 8000.
-
-# Skipped until villagesql-server#1685 is fixed: on Linux CI the bulk load
-# hangs with the 10M redo log.
---skip Hangs on a 10M redo log until villagesql-server#1685 is fixed
 
 INSTALL EXTENSION vsql_textsearch;
 

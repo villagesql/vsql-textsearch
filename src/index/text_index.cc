@@ -30,8 +30,11 @@
 namespace vts::index {
 namespace {
 
-// Segment bytes go to storage in appends of at most this size.
-constexpr size_t kAppendChunk = 1 << 20;
+// Segment bytes go to storage in appends of at most this size. Each append is
+// one mini-transaction, and InnoDB reserves redo space for at most 64 KB per
+// thread between two checks for free space (LOG_CHECKPOINT_FREE_PER_THREAD *
+// UNIV_PAGE_SIZE), so an append must stay below that.
+constexpr size_t kAppendChunk = 32 << 10;
 
 }  // namespace
 
