@@ -183,9 +183,7 @@ bool query_bytes_text(Span<const unsigned char> bytes, std::string_view *text) {
   return true;
 }
 
-// The document is a DOC value, which the server passes as it is stored. Only
-// the ranked text of the query counts: a filter decides which rows the scan
-// returns, not their scores.
+// The document is a DOC value, which the server passes as it is stored.
 void bm25_distance_impl(CustomArg doc, BinaryArg query, RealResult out) {
   if (doc.is_null() || query.is_null()) {
     out.set_null();
@@ -199,16 +197,16 @@ void bm25_distance_impl(CustomArg doc, BinaryArg query, RealResult out) {
     out.error("bm25_distance: invalid DOC value");
     return;
   }
-  if (!query_bytes_text(query.value(), &value) ||
-      !decode_query_value(value, &parts)) {
+  if (!query_bytes_text(query.value(), &value)) {
     out.error("bm25_distance: invalid query");
     return;
   }
-  const std::string_view query_str = parts.text;
+  parts = decode_query_value(value);
   double score = 0.0;
   std::string error;
   try {
-    if (!vts::vef::standalone_score(doc_str, query_str, &score, &error)) {
+    if (!vts::vef::standalone_score(doc_str, vts::vef::scoring_key(parts),
+                                    &score, &error)) {
       out.error(error);
       return;
     }
@@ -218,6 +216,40 @@ void bm25_distance_impl(CustomArg doc, BinaryArg query, RealResult out) {
   }
   // Ascending distance is descending score.
   out.set(-score);
+}
+
+// bm25_highlight(doc, query): the document as HTML, with the words the scan
+// of the same query ranks by wrapped in <b> and </b>.
+void bm25_highlight_impl(CustomArg doc, BinaryArg query, StringResult out) {
+  if (doc.is_null() || query.is_null()) {
+    out.set_null();
+    return;
+  }
+  const auto dv = doc.value();
+  std::string_view doc_str;
+  std::string_view value;
+  QueryValue parts;
+  if (!key_doc_text(dv.data(), dv.size(), &doc_str)) {
+    out.error("bm25_highlight: invalid DOC value");
+    return;
+  }
+  if (!query_bytes_text(query.value(), &value)) {
+    out.error("bm25_highlight: invalid query");
+    return;
+  }
+  parts = decode_query_value(value);
+  try {
+    std::string text;
+    std::string error;
+    if (!vts::vef::highlight(doc_str, vts::vef::scoring_key(parts), &text,
+                             &error)) {
+      out.error(error);
+      return;
+    }
+    out.set(text);
+  } catch (...) {
+    out.error("bm25_highlight: internal error");
+  }
 }
 
 // bm25_score(pk, query): the score the bm25 scan with this query text ranked
@@ -231,15 +263,16 @@ void bm25_score_impl(IntArg pk, BinaryArg query, RealResult out) {
   }
   std::string_view value;
   QueryValue parts;
-  if (!query_bytes_text(query.value(), &value) ||
-      !decode_query_value(value, &parts)) {
+  if (!query_bytes_text(query.value(), &value)) {
     out.error("bm25_score: invalid query");
     return;
   }
+  parts = decode_query_value(value);
   double score = 0.0;
   std::string error;
   try {
-    if (!vts::vef::score_by_pk(pk.value(), parts.text, &score, &error)) {
+    if (!vts::vef::score_by_pk(pk.value(), vts::vef::scoring_key(parts), &score,
+                               &error)) {
       out.error(error);
       return;
     }
@@ -250,18 +283,14 @@ void bm25_score_impl(IntArg pk, BinaryArg query, RealResult out) {
   out.set(score);
 }
 
-// bm25_query(text, filter): a ranked query with a Boolean filter, as one
-// value (vef/query_value.h). A NULL filter is no filter.
-void bm25_query_impl(StringArg text, StringArg filter, StringResult out) {
+// bm25_query(text): ranked text that uses operators, as one value
+// (vef/query_value.h).
+void bm25_query_impl(StringArg text, StringResult out) {
   if (text.is_null()) {
     out.set_null();
     return;
   }
-  if (filter.is_null()) {
-    out.set(text.value());
-    return;
-  }
-  out.set(vts::vef::encode_query_value(text.value(), filter.value()));
+  out.set(vts::vef::encode_query_value(text.value()));
 }
 
 // Maintenance functions. An index is named by its id, "tablespace:root
@@ -273,6 +302,14 @@ void bm25_indexes_impl(StringResult out) {
     out.set(vts::vef::all_index_status());
   } catch (...) {
     out.error("bm25_indexes: internal error");
+  }
+}
+
+void bm25_spill_all_impl(StringResult out) {
+  try {
+    out.set(vts::vef::spill_all_indexes());
+  } catch (...) {
+    out.error("bm25_spill_all: internal error");
   }
 }
 
@@ -404,9 +441,16 @@ VEF_GENERATE_ENTRY_POINTS(
               .param(::vsql::INT)
               .param(::vsql::BINARY)
               .build())
+    .func(::vsql::make_func<&bm25_highlight_impl>("bm25_highlight")
+              .returns(::vsql::STRING)
+              .param(DOC)
+              .param(::vsql::BINARY)
+              // An escaped byte takes at most 6 bytes, and each match adds
+              // 7 around at least one byte.
+              .max_result_length(13 * kMaxDocBytes)
+              .build())
     .func(::vsql::make_func<&bm25_query_impl>("bm25_query")
               .returns(::vsql::STRING)
-              .param(::vsql::STRING)
               .param(::vsql::STRING)
               .deterministic()
               .max_result_length(kMaxDocBytes)
@@ -426,6 +470,11 @@ VEF_GENERATE_ENTRY_POINTS(
               "bm25_spill")
               .returns(::vsql::STRING)
               .param(::vsql::STRING)
+              .max_result_length(kMaxStatusBytes)
+              .build())
+    .func(::vsql::make_func<&bm25_spill_all_impl>("bm25_spill_all")
+              .returns(::vsql::STRING)
+              .no_params()
               .max_result_length(kMaxStatusBytes)
               .build())
     .func(::vsql::make_func<&index_op_impl<&vts::vef::merge_index>>(

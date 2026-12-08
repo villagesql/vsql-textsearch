@@ -1,0 +1,66 @@
+INSTALL EXTENSION vsql_textsearch;
+CREATE TABLE docs (id INT PRIMARY KEY, body DOC(200));
+CREATE INDEX idx ON docs (body) USING EXTENDED(vsql_textsearch.bm25)
+WITH (analyzer = 'simple');
+CREATE TABLE ft (id INT PRIMARY KEY, body VARCHAR(200), FULLTEXT (body))
+ENGINE=InnoDB;
+INSERT INTO ft VALUES
+(1, 'red fox jumps'), (2, 'lazy dog sleeps'), (3, 'red dog barks'),
+(4, 'colour chart'), (5, 'color chart'), (6, 'red car parked'),
+(7, 'automobile shop'), (8, 'red big brown fox'),
+(9, 'fox seen near red barn'), (10, 'well known chart'),
+(11, 'known well'), (12, 'email server mail'), (13, 'fox and fox again');
+INSERT INTO docs SELECT id, body FROM ft;
+# Expected: same = 1 on every row
+query	bm25	innodb	same
++red dog	1,3,6,8,9	1,3,6,8,9	1
+query	bm25	innodb	same
++red -dog	1,6,8,9	1,6,8,9	1
+query	bm25	innodb	same
+red ~dog	1,3,6,8,9	1,3,6,8,9	1
+query	bm25	innodb	same
+col*	4,5	4,5	1
+query	bm25	innodb	same
+"red dog"	3	3	1
+query	bm25	innodb	same
++red +(car automobile)	6	6	1
+query	bm25	innodb	same
+-dog	NULL	NULL	1
+query	bm25	innodb	same
+~dog	NULL	NULL	1
+query	bm25	innodb	same
+red -(fox car)	3	3	1
+query	bm25	innodb	same
++(fox dog) -lazy	1,3,8,9,13	1,3,8,9,13	1
+query	bm25	innodb	same
+well-known	NULL	NULL	1
+query	bm25	innodb	same
+chart -well	4,5	4,5	1
+query	bm25	innodb	same
+"red fox"@1	NULL	NULL	1
+query	bm25	innodb	same
+"red fox"@2	1	1	1
+query	bm25	innodb	same
+"red fox"@3	1	1	1
+query	bm25	innodb	same
+"red fox"@4	1,8,9	1,8,9	1
+query	bm25	innodb	same
+"fox red"@3	1	1	1
+query	bm25	innodb	same
++ red	1,3,6,8,9	1,3,6,8,9	1
+query	bm25	innodb	same
+red >dog	1,2,3,6,8,9	1,2,3,6,8,9	1
+query	bm25	innodb	same
+e-mail	NULL	NULL	1
+query	bm25	innodb	same
++red fox*	1,3,6,8,9	1,3,6,8,9	1
+query	bm25	innodb	same
+(red (fox -big))	1,3,6,8,9,13	1,3,6,8,9,13	1
+query	bm25	innodb	same
+"fox fox"@2	1,8,9,13	1,8,9,13	1
+query	bm25	innodb	same
+"fox fox"@3	1,8,9,13	1,8,9,13	1
+query	bm25	innodb	same
+"fox fox"@4	1,8,9,13	1,8,9,13	1
+DROP TABLE docs, ft;
+UNINSTALL EXTENSION vsql_textsearch;

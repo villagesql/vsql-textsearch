@@ -63,8 +63,8 @@ void UnicodeTokenizer::tokenize(std::string_view utf8, TokenSink out) const {
 
   const auto end_token = [&]() {
     if (in_token && has_word) {
-      out(Token{utf8.substr(token_start, token_end - token_start),
-                position++});
+      out(Token{utf8.substr(token_start, token_end - token_start), position++,
+                token_start, token_end});
     }
     in_token = false;
     has_word = false;
@@ -121,7 +121,7 @@ void UnicodeTokenizer::tokenize(std::string_view utf8, TokenSink out) const {
       case CharClass::kPictographic: {
         end_token();
         const size_t end = skip_extend(utf8, pos);
-        out(Token{utf8.substr(start, end - start), position++});
+        out(Token{utf8.substr(start, end - start), position++, start, end});
         pos = end;
         break;
       }
@@ -161,17 +161,20 @@ void WhitespaceTokenizer::tokenize(std::string_view utf8,
                                    TokenSink out) const {
   uint32_t position = 0;
   std::string term;
+  size_t term_start = 0;
   size_t pos = 0;
   while (pos < utf8.size()) {
+    const size_t start = pos;
     const char32_t cp = decode_utf8(utf8, &pos);
     if (is_whitespace(cp)) {
-      if (!term.empty()) out(Token{term, position++});
+      if (!term.empty()) out(Token{term, position++, term_start, start});
       term.clear();
     } else {
+      if (term.empty()) term_start = start;
       append_utf8(cp, &term);
     }
   }
-  if (!term.empty()) out(Token{term, position++});
+  if (!term.empty()) out(Token{term, position++, term_start, utf8.size()});
 }
 
 void NgramTokenizer::tokenize(std::string_view utf8, TokenSink out) const {
@@ -187,14 +190,14 @@ void NgramTokenizer::tokenize(std::string_view utf8, TokenSink out) const {
   const auto end_run = [&]() {
     if (run.empty()) return;
     if (run.size() <= n_) {
-      out(Token{utf8.substr(run.front().start,
-                            run.back().end - run.front().start),
-                position++});
+      out(Token{
+          utf8.substr(run.front().start, run.back().end - run.front().start),
+          position++, run.front().start, run.back().end});
     } else {
       for (size_t i = 0; i + n_ <= run.size(); i++) {
         const size_t start = run[i].start;
         const size_t end = run[i + n_ - 1].end;
-        out(Token{utf8.substr(start, end - start), position++});
+        out(Token{utf8.substr(start, end - start), position++, start, end});
       }
     }
     run.clear();

@@ -75,6 +75,13 @@ bool matches(const Node &node, const DocumentTerms &document) {
     case Node::Kind::kTerm:
       return document.has(node.term, node.prefix);
     case Node::Kind::kPhrase: {
+      if (node.distance > 0) {
+        std::vector<std::vector<uint32_t>> at;
+        for (const PhraseTerm &t : node.phrase) {
+          at.push_back(document.all_positions(t.term, t.prefix));
+        }
+        return within_distance(at, node.distance);
+      }
       // Every start position of the first term is a candidate; the others
       // must sit at their offsets from it.
       const PhraseTerm &first = node.phrase.front();

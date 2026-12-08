@@ -1,5 +1,6 @@
-# bm25 maintenance functions: bm25_indexes(), bm25_status(), bm25_spill()
-# and bm25_merge(), and index settings kept across a restart.
+# bm25 maintenance functions: bm25_indexes(), bm25_status(), bm25_spill(),
+# bm25_spill_all() and bm25_merge(), and index settings kept across a
+# restart.
 
 INSTALL EXTENSION vsql_textsearch;
 
@@ -60,6 +61,22 @@ SELECT JSON_EXTRACT(bm25_merge(@id), '$.live_versions', '$.segments')
 
 --echo # The index still answers. Expected: 1 .. 5
 SELECT id FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+
+--echo # bm25_spill_all() spills every loaded index. Expected: the memtables
+--echo # of docs (empty), docs2 and docs3 (one document each), then none
+CREATE TABLE docs2 (id INT PRIMARY KEY, body DOC(100));
+CREATE INDEX idx_body2 ON docs2 (body) USING EXTENDED(vsql_textsearch.bm25);
+CREATE TABLE docs3 (id INT PRIMARY KEY, body DOC(100));
+CREATE INDEX idx_body3 ON docs3 (body) USING EXTENDED(vsql_textsearch.bm25);
+INSERT INTO docs2 VALUES (1, 'fox');
+INSERT INTO docs3 VALUES (1, 'dog');
+--sorted_result
+SELECT j.memtable FROM JSON_TABLE(bm25_indexes(), '$[*]'
+  COLUMNS (memtable INT PATH '$.memtable')) AS j;
+--sorted_result
+SELECT j.memtable FROM JSON_TABLE(bm25_spill_all(), '$[*]'
+  COLUMNS (memtable INT PATH '$.memtable')) AS j;
+DROP TABLE docs2, docs3;
 
 --echo # Unknown ids and NULL
 --error 3200

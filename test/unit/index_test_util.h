@@ -68,7 +68,7 @@ inline std::optional<double> reference_score(const analysis::Analyzer &analyzer,
     if (it == tf.end()) continue;
     matched = true;
     const scoring::TermScorer scorer(params, scan.stats(), scan.doc_freq(i),
-                                     scan.terms()[i].count);
+                                     scan.terms()[i].weight);
     sum += scorer.score(it->second, scoring::encode_length(length));
   }
   if (!matched) return std::nullopt;

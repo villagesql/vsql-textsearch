@@ -45,6 +45,27 @@ id
 3
 4
 5
+# bm25_spill_all() spills every loaded index. Expected: the memtables
+# of docs (empty), docs2 and docs3 (one document each), then none
+CREATE TABLE docs2 (id INT PRIMARY KEY, body DOC(100));
+CREATE INDEX idx_body2 ON docs2 (body) USING EXTENDED(vsql_textsearch.bm25);
+CREATE TABLE docs3 (id INT PRIMARY KEY, body DOC(100));
+CREATE INDEX idx_body3 ON docs3 (body) USING EXTENDED(vsql_textsearch.bm25);
+INSERT INTO docs2 VALUES (1, 'fox');
+INSERT INTO docs3 VALUES (1, 'dog');
+SELECT j.memtable FROM JSON_TABLE(bm25_indexes(), '$[*]'
+  COLUMNS (memtable INT PATH '$.memtable')) AS j;
+memtable
+0
+1
+1
+SELECT j.memtable FROM JSON_TABLE(bm25_spill_all(), '$[*]'
+  COLUMNS (memtable INT PATH '$.memtable')) AS j;
+memtable
+0
+0
+0
+DROP TABLE docs2, docs3;
 # Unknown ids and NULL
 SELECT bm25_status('0:0');
 ERROR HY000: VDF error in function 'bm25_status': no loaded bm25 index with id '0:0' (see bm25_indexes())

@@ -162,6 +162,7 @@ class Scan {
     size_t leaf = 0;                       // kTerm
     std::vector<size_t> phrase_leaves;     // kPhrase
     std::vector<uint32_t> phrase_offsets;  // kPhrase, from the first word
+    uint32_t distance = 0;                 // kPhrase: see query::Node
     std::vector<FilterNode> children;      // kAnd, kOr, kNot
   };
   // What the batch's leaf cursors say about one document. Documents are
@@ -199,6 +200,10 @@ class Scan {
   // For the terms the index has: sources and scorers, in query order.
   std::vector<TermSources> sources_;
   std::vector<scoring::TermScorer> scorers_;
+  // The same for the ~ terms, whose scores are below zero. They add no
+  // documents: they lower the score of a document the others found.
+  std::vector<TermSources> penalty_sources_;
+  std::vector<scoring::TermScorer> penalty_scorers_;
 
   std::unordered_set<DocId> returned_;
   std::vector<scoring::ScoredDoc> hits_;
@@ -238,23 +243,27 @@ class TextIndex {
     merge_hook_ = std::move(hook);
   }
 
-  // Ranked scan over the terms of query text. read_view nullptr is a locking
-  // read: it sees every version whose delete has not committed, and each hit
-  // must pass validate() once the server has locked the row. Hits are
+  // Ranked scan over the terms of query text, with the operators of
+  // query::parse_ranked() if operators is set. read_view nullptr is a
+  // locking read: it sees every version whose delete has not committed, and
+  // each hit must pass validate() once the server has locked the row. Hits are
   // computed batch at a time.
   //
-  // With a filter, only documents that match it are returned, still in score
-  // order with the same scores. The filter is decided from postings before
-  // scoring, a phrase or word distance from the positions of its words.
-  std::unique_ptr<Scan> scan(
-      std::string_view query_text, ReadView read_view, size_t batch = 100,
-      const query::BooleanQuery *filter = nullptr) const {
-    return scan(query_text, read_view, *oracle_, batch, filter);
+  // With a filter, or a +, -, phrase or group in the query, only documents
+  // that match it are returned, still in score order with the same scores.
+  // It is decided from postings before scoring, a phrase from the positions
+  // of its words.
+  std::unique_ptr<Scan> scan(std::string_view query_text, ReadView read_view,
+                             size_t batch = 100,
+                             const query::BooleanQuery *filter = nullptr,
+                             bool operators = false) const {
+    return scan(query_text, read_view, *oracle_, batch, filter, operators);
   }
   // oracle must outlive the scan; filter is copied.
   std::unique_ptr<Scan> scan(std::string_view query_text, ReadView read_view,
                              const TrxOracle &oracle, size_t batch,
-                             const query::BooleanQuery *filter = nullptr) const;
+                             const query::BooleanQuery *filter = nullptr,
+                             bool operators = false) const;
 
   // For a locking read: true if hit is the row's current version, given the
   // transaction that last changed the row (read after locking it).
@@ -285,6 +294,16 @@ class TextIndex {
   // word's leaf needs positions.
   Status filter_leaf_locked(const std::string &term, bool prefix,
                             bool with_positions, Scan::FilterLeaf *out) const;
+  // The terms of the index, other than term, within max_edits of it and
+  // starting with the same character, with their edits: the fewest edits
+  // first, at most kMaxFuzzyTerms. Needs the latch.
+  Status fuzzy_terms_locked(
+      const std::string &term, uint32_t max_edits,
+      std::vector<std::pair<std::string, uint32_t>> *out) const;
+  // The terms of the index that start with prefix, in order; an error if
+  // there are more than kMaxPrefixTerms. Needs the latch.
+  Status prefix_terms_locked(const std::string &prefix,
+                             std::vector<std::string> *out) const;
   // Compiles node into out, adding its leaves to scan.
   Status compile_filter_locked(const query::Node &node, Scan *scan,
                                Scan::FilterNode *out) const;

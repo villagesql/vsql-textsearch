@@ -14,23 +14,16 @@
  * along with this program; if not, see <https://www.gnu.org/licenses/>.
  */
 
-// How a search reaches the index today: one value carrying the ranked query
-// text and an optional filter, because a scan gets only one constant
-// argument of its ORDER BY function. bm25_query(text, filter) builds the
-// value; a plain string is a ranked query with no filter.
+// How a search reaches the index: the second argument of bm25_distance(),
+// a plain string, or a bm25_query(text) value, whose text may use the
+// operators of query::parse_ranked(). A plain string is plain ranked text.
 //
-//   ORDER BY bm25_distance(body, bm25_query('lazy fox', 'fox & !dog'))
-//
-// Only this transport is temporary: the filter's evaluation over postings
-// (index::TextIndex::scan) does not depend on it.
-// TODO(villagesql-indexing): pass the filter as its own argument once the
-// server's KNN path takes more than one constant argument.
+//   SET @q = bm25_query('+lazy -cat fox');
+//   ... ORDER BY bm25_distance(body, @q)
 
 #ifndef VTS_VEF_QUERY_VALUE_H
 #define VTS_VEF_QUERY_VALUE_H
 
-#include <cstddef>
-#include <optional>
 #include <string>
 #include <string_view>
 
@@ -38,46 +31,34 @@ namespace vts::vef {
 
 struct QueryValue {
   std::string_view text;
-  std::optional<std::string_view> filter;
+  bool operators = false;  // the text uses operators
 };
 
-// The value starts with this marker, then the text's length in decimal and
-// ':', then the text, then the filter. The marker's control characters keep
-// it apart from text anyone would search for.
+// A bm25_query() value is this marker, then the text. Its control
+// characters keep it apart from text anyone would search for.
 inline constexpr std::string_view kQueryValueMarker = "\x1f" "bm25_query\x1f";
 
-inline std::string encode_query_value(std::string_view text,
-                                      std::string_view filter) {
+inline std::string encode_query_value(std::string_view text) {
   std::string out(kQueryValueMarker);
-  out += std::to_string(text.size());
-  out += ':';
   out += text;
-  out += filter;
   return out;
 }
 
-// The parts of value, which views into it; false if it carries the marker
-// but is malformed. A value without the marker is all ranked text.
-inline bool decode_query_value(std::string_view value, QueryValue *out) {
+// What scores depend on, to match a scan with the calls that score its rows:
+// the text, and whether it uses operators.
+inline std::string scoring_key(const QueryValue &q) {
+  std::string key;
+  if (q.operators) key += '\x1f';
+  key += q.text;
+  return key;
+}
+
+// The parts of value, which views into it.
+inline QueryValue decode_query_value(std::string_view value) {
   if (value.substr(0, kQueryValueMarker.size()) != kQueryValueMarker) {
-    *out = QueryValue{value, std::nullopt};
-    return true;
+    return QueryValue{value, false};
   }
-  value.remove_prefix(kQueryValueMarker.size());
-  const size_t colon = value.find(':');
-  if (colon == std::string_view::npos || colon == 0 || colon > 10) {
-    return false;
-  }
-  size_t length = 0;
-  for (size_t i = 0; i < colon; i++) {
-    const char c = value[i];
-    if (c < '0' || c > '9') return false;
-    length = length * 10 + static_cast<size_t>(c - '0');
-  }
-  value.remove_prefix(colon + 1);
-  if (length > value.size()) return false;
-  *out = QueryValue{value.substr(0, length), value.substr(length)};
-  return true;
+  return QueryValue{value.substr(kQueryValueMarker.size()), true};
 }
 
 }  // namespace vts::vef

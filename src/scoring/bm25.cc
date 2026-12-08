@@ -71,8 +71,8 @@ uint32_t decode_length(uint8_t norm) {
 }
 
 TermScorer::TermScorer(const Bm25Params &params, const CollectionStats &stats,
-                       uint64_t doc_freq, uint32_t count)
-    : weight_(static_cast<double>(count) * idf(stats.doc_count, doc_freq) *
+                       uint64_t doc_freq, double query_weight)
+    : weight_(query_weight * idf(stats.doc_count, doc_freq) *
               (params.k1 + 1.0)) {
   const double average = stats.average_length();
   for (size_t norm = 0; norm < length_factor_.size(); norm++) {

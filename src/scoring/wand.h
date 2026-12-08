@@ -150,6 +150,11 @@ class Search {
   std::vector<CachedBlock> blocks;  // by term index, reset for each part
   const DocFilter &accept;
   TopKStats &stats;
+  // If set, the final score of a document from its terms' score. It must
+  // not raise the score, so the terms' bounds stay bounds; it is asked
+  // only when the terms' score would enter the top k, in ascending
+  // document order within a part.
+  std::function<double(DocId, double)> adjust;
 };
 
 // One query term's cursor in a part.
@@ -285,11 +290,13 @@ void search_part(const std::vector<Term<C>> &terms, Search &search) {
           sum.add(cursors[i].index, cursors[i].scorer->score(p.tf(), p.norm()));
         }
         s.docs_scored++;
-        const double score = sum.take();
+        double score = sum.take();
         if (top.may_enter(score)) {
           const C &p = *cursors[0].postings;
           const DocId doc = p.global(pivot_doc);
-          if (top.would_enter(doc, score)) {
+          if (top.would_enter(doc, score) &&
+              (!search.adjust ||
+               top.would_enter(doc, score = search.adjust(doc, score)))) {
             const DocLocation location = p.location();
             if (search.accept) s.filter_calls++;
             if (!search.accept || search.accept(doc, location)) {

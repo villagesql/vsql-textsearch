@@ -20,6 +20,8 @@
 #include <charconv>
 #include <stdexcept>
 
+#include "analysis/utf8.h"
+
 namespace vts::query {
 
 namespace {
@@ -493,20 +495,287 @@ bool guarantees(const Node &node) {
 
 }  // namespace
 
-std::vector<QueryTerm> ranked_terms(const analysis::Analyzer &analyzer,
-                                    std::string_view text) {
-  std::vector<QueryTerm> terms;
-  analyzer.analyze(text, [&](const Token &token) {
-    const auto it = std::find_if(
-        terms.begin(), terms.end(),
-        [&](const QueryTerm &t) { return t.term == token.term; });
-    if (it != terms.end()) {
-      it->count++;
-    } else {
-      terms.push_back(QueryTerm{std::string(token.term), 1});
+namespace {
+
+std::vector<char32_t> code_points(std::string_view s) {
+  std::vector<char32_t> out;
+  for (size_t pos = 0; pos < s.size();) {
+    out.push_back(analysis::decode_utf8(s, &pos));
+  }
+  return out;
+}
+
+// InnoDB's operator characters: fts0blex.l's [*()+\-<>~@].
+bool is_operator(char c) {
+  return c == '*' || c == '(' || c == ')' || c == '+' || c == '-' || c == '<' ||
+         c == '>' || c == '~' || c == '@';
+}
+
+// A lexeme of ranked text, as InnoDB's lexer splits it.
+struct RankedLexeme {
+  enum class Type { kEnd, kOperator, kWord, kText };
+  Type type = Type::kEnd;
+  char op = 0;            // kOperator
+  std::string_view text;  // kWord; kText: inside the quotes
+};
+
+class RankedLexer {
+ public:
+  explicit RankedLexer(std::string_view text) : text_(text) { advance(); }
+
+  const RankedLexeme &peek() const { return current_; }
+
+  RankedLexeme take() {
+    RankedLexeme l = current_;
+    advance();
+    return l;
+  }
+
+ private:
+  void advance() {
+    current_ = RankedLexeme{};
+    // Characters no rule takes, such as %, are skipped.
+    while (pos_ < text_.size() &&
+           (is_space(text_[pos_]) || text_[pos_] == '%')) {
+      pos_++;
     }
+    if (pos_ >= text_.size()) return;
+    const char c = text_[pos_];
+    if (is_operator(c)) {
+      current_.type = RankedLexeme::Type::kOperator;
+      current_.op = c;
+      pos_++;
+    } else if (c == '"') {
+      size_t close = text_.find('"', pos_ + 1);
+      if (close == std::string_view::npos) close = text_.size();
+      current_.type = RankedLexeme::Type::kText;
+      current_.text = text_.substr(pos_ + 1, close - pos_ - 1);
+      pos_ = std::min(close + 1, text_.size());
+    } else {
+      const size_t start = pos_;
+      while (pos_ < text_.size() && !is_space(text_[pos_]) &&
+             !is_operator(text_[pos_]) && text_[pos_] != '"' &&
+             text_[pos_] != '%') {
+        pos_++;
+      }
+      current_.type = RankedLexeme::Type::kWord;
+      current_.text = text_.substr(start, pos_ - start);
+    }
+  }
+
+  std::string_view text_;
+  size_t pos_ = 0;
+  RankedLexeme current_;
+};
+
+// The number of an @N, or nothing.
+std::optional<uint32_t> take_number(RankedLexer *lexer) {
+  if (lexer->peek().type != RankedLexeme::Type::kOperator ||
+      lexer->peek().op != '@') {
+    return std::nullopt;
+  }
+  lexer->take();
+  const RankedLexeme n = lexer->peek();
+  if (n.type != RankedLexeme::Type::kWord || n.text.empty() ||
+      n.text.size() > 6 ||
+      !std::all_of(n.text.begin(), n.text.end(),
+                   [](char c) { return c >= '0' && c <= '9'; })) {
+    return std::nullopt;
+  }
+  lexer->take();
+  return static_cast<uint32_t>(std::stoul(std::string(n.text)));
+}
+
+class RankedParser {
+ public:
+  RankedParser(const Analyzer &analyzer, std::string_view text)
+      : analyzer_(analyzer), lexer_(text) {}
+
+  RankedNode parse() {
+    RankedNode root;
+    parse_list(&root, /*in_group=*/false);
+    return root;
+  }
+
+ private:
+  using Type = RankedLexeme::Type;
+
+  // Fills group until its ) or the end of the text.
+  void parse_list(RankedNode *group, bool in_group) {
+    char pending = 0;  // the operator for the next word, phrase or group
+    while (lexer_.peek().type != Type::kEnd) {
+      const RankedLexeme l = lexer_.take();
+      if (l.type == Type::kOperator) {
+        switch (l.op) {
+          case '+':
+          case '-':
+          case '<':
+          case '>':
+          case '~':
+            pending = l.op;
+            break;
+          case '(': {
+            RankedNode child;
+            parse_list(&child, /*in_group=*/true);
+            if (!child.children.empty()) add(group, std::move(child), pending);
+            pending = 0;
+            break;
+          }
+          case ')':
+            if (in_group) return;
+            break;
+          default:  // a * or @ with no word before it
+            break;
+        }
+      } else if (l.type == Type::kWord) {
+        add_word(group, l.text, pending);
+        pending = 0;
+      } else {
+        add_phrase(group, l.text, pending);
+        pending = 0;
+      }
+    }
+  }
+
+  // Sets node's presence and weight from op, and adds it to group.
+  static void add(RankedNode *group, RankedNode node, char op) {
+    switch (op) {
+      case '+':
+        node.presence = RankedNode::Presence::kRequired;
+        break;
+      case '-':
+        node.presence = RankedNode::Presence::kExcluded;
+        break;
+      case '>':
+        node.weight = 1.5;
+        break;
+      case '<':
+        node.weight = 1.0 / 1.5;
+        break;
+      case '~':
+        node.weight = -0.5;
+        break;
+    }
+    group->children.push_back(std::move(node));
+  }
+
+  void add_word(RankedNode *group, std::string_view text, char op) {
+    bool prefix = false;
+    uint32_t edits = 0;
+    if (lexer_.peek().type == Type::kOperator && lexer_.peek().op == '*') {
+      lexer_.take();
+      prefix = true;
+    } else if (const std::optional<uint32_t> n = take_number(&lexer_)) {
+      edits = std::min<uint32_t>(*n, 2);
+    }
+    // The analyzer may split the word; a prefix applies to its last term.
+    std::vector<std::string> terms;
+    analyzer_.analyze(
+        text, [&](const Token &token) { terms.emplace_back(token.term); });
+    for (size_t k = 0; k < terms.size(); k++) {
+      RankedNode node;
+      node.kind = RankedNode::Kind::kWord;
+      node.word.term = std::move(terms[k]);
+      node.word.max_edits = edits;
+      node.word.prefix = prefix && k + 1 == terms.size();
+      add(group, std::move(node), op);
+    }
+  }
+
+  void add_phrase(RankedNode *group, std::string_view text, char op) {
+    RankedNode node;
+    node.distance = take_number(&lexer_).value_or(0);
+    bool first = true;
+    uint32_t start = 0;
+    analyzer_.analyze(text, [&](const Token &token) {
+      if (first) start = token.position;
+      first = false;
+      node.phrase.push_back(
+          PhraseTerm{std::string(token.term), token.position - start, false});
+    });
+    if (node.phrase.empty()) return;
+    if (node.phrase.size() == 1) {
+      node.kind = RankedNode::Kind::kWord;
+      node.word.term = std::move(node.phrase[0].term);
+      node.phrase.clear();
+      node.distance = 0;
+    } else {
+      node.kind = RankedNode::Kind::kPhrase;
+    }
+    add(group, std::move(node), op);
+  }
+
+  const Analyzer &analyzer_;
+  RankedLexer lexer_;
+};
+
+}  // namespace
+
+bool within_distance(const std::vector<std::vector<uint32_t>> &positions,
+                     uint32_t distance) {
+  // Every position of every word, by position, labeled with its word; the
+  // smallest windows holding all words, by two pointers. A repeated word
+  // ("fox fox") has the same positions each time, so one position can
+  // stand for both, as in InnoDB.
+  std::vector<std::pair<uint32_t, size_t>> all;
+  for (size_t w = 0; w < positions.size(); w++) {
+    if (positions[w].empty()) return false;
+    for (const uint32_t p : positions[w]) all.emplace_back(p, w);
+  }
+  std::sort(all.begin(), all.end());
+  std::vector<size_t> count(positions.size(), 0);
+  size_t covered = 0;
+  size_t left = 0;
+  for (size_t right = 0; right < all.size(); right++) {
+    if (count[all[right].second]++ == 0) covered++;
+    while (covered == positions.size()) {
+      if (all[right].first - all[left].first < distance) return true;
+      if (--count[all[left].second] == 0) covered--;
+      left++;
+    }
+  }
+  return false;
+}
+
+RankedNode parse_ranked(const analysis::Analyzer &analyzer,
+                        std::string_view text, bool operators) {
+  if (operators) return RankedParser(analyzer, text).parse();
+  RankedNode root;
+  analyzer.analyze(text, [&](const Token &token) {
+    RankedNode node;
+    node.kind = RankedNode::Kind::kWord;
+    node.word.term = std::string(token.term);
+    root.children.push_back(std::move(node));
   });
-  return terms;
+  return root;
+}
+
+uint32_t edit_distance(std::string_view a, std::string_view b, uint32_t limit) {
+  const std::vector<char32_t> s = code_points(a);
+  const std::vector<char32_t> t = code_points(b);
+  const size_t gap =
+      s.size() > t.size() ? s.size() - t.size() : t.size() - s.size();
+  if (gap > limit) return limit + 1;
+  // Optimal string alignment: three rows of the edit matrix.
+  std::vector<uint32_t> before(t.size() + 1), prev(t.size() + 1),
+      row(t.size() + 1);
+  for (size_t j = 0; j <= t.size(); j++) prev[j] = static_cast<uint32_t>(j);
+  for (size_t i = 1; i <= s.size(); i++) {
+    row[0] = static_cast<uint32_t>(i);
+    uint32_t best = row[0];
+    for (size_t j = 1; j <= t.size(); j++) {
+      const uint32_t cost = s[i - 1] == t[j - 1] ? 0 : 1;
+      row[j] = std::min({prev[j] + 1, row[j - 1] + 1, prev[j - 1] + cost});
+      if (i > 1 && j > 1 && s[i - 1] == t[j - 2] && s[i - 2] == t[j - 1]) {
+        row[j] = std::min(row[j], before[j - 2] + 1);
+      }
+      best = std::min(best, row[j]);
+    }
+    if (best > limit) return limit + 1;
+    std::swap(before, prev);
+    std::swap(prev, row);
+  }
+  return std::min(prev[t.size()], limit + 1);
 }
 
 std::optional<BooleanQuery> BooleanQuery::parse(
