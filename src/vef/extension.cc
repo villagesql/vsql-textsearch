@@ -304,7 +304,7 @@ constexpr auto DOC =
         .max_persisted_length(
             static_cast<int64_t>(kColumnRefBytes + kDocLengthBytes +
                                  kMaxDocBytes))
-        .params<DocParams, &DocParams::parse, &DocParams::to_strings>()
+        .params<DocParams>()
         .int_to_params<&doc_int_to_params>()
         .resolve_params<&doc_resolve_params>()
         .from_string<&doc_from_string>()
