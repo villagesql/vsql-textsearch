@@ -27,25 +27,25 @@ The column type and the SQL surface are work in progress:
   at most 16303 bytes. VARCHAR and TEXT columns are not supported yet.
 - A search is `ORDER BY bm25_distance(column, 'query') LIMIT n`, served by
   the index, and `bm25_distance` works only in a query the index serves. A
-  Boolean filter rides along inside the query argument,
-  `bm25_query('query', 'filter')`, because the server passes the index only
-  one constant argument; and that value must come through a user variable
-  or a prepared-statement parameter, because the server converts only a
-  literal, a parameter or a variable to the column's type. That transport
-  is temporary; the filter itself is not (see "Filters").
+  query with operators is a `bm25_query('query')` value (see "Query
+  operators"), which must come through a user variable or a
+  prepared-statement parameter, because the server converts only a
+  literal, a parameter or a variable to the column's type.
 - Create the index on an empty table, then insert. `CREATE INDEX` on a
   table that already has rows stops the server with an InnoDB assertion
   (`custom_column.cc: old_index != nullptr`).
 - The tests cover the index search on its own and subqueries with the same
   query text. Joins and other query shapes are not tested.
-- A bad index option (`WITH (...)`) or a bad filter fails with
+- A bad index option (`WITH (...)`), or a `word*` that matches more than
+  1024 words, fails with
   `ERROR HY000: InnoDB: Custom type operation failed. See server error log
   for details.` The reason is only in the server error log.
 - A large load can hang a server with a small redo log, such as MTR's 10M
   default, when the redo log fills (villagesql-server#1685). For large
   loads, start the server with `--innodb-redo-log-capacity=2G`.
 - The maintenance functions (`bm25_indexes`, `bm25_status`, `bm25_spill`,
-  `bm25_merge`) are a temporary interface for testing and inspection. They
+  `bm25_spill_all`, `bm25_merge`) are a temporary interface for testing
+  and inspection. They
   name an index by an internal id (`tablespace:root page`) and check no
   privileges. They will be replaced once the server can resolve an index by
   name.
@@ -90,6 +90,20 @@ scan did not return it fails the same way. An `UNSIGNED` key can also, in
 rare cases, return the score of another row (one whose id differs by
 2^(bits-1)), so do not use it on such tables.
 
+`bm25_highlight(column, 'query')` returns the document as HTML, with each
+word that the search ranks by wrapped in `<b>` and `</b>`, in the form the
+document has it ("Foxes" for the query "fox"). Like `bm25_distance`, it needs a scan
+of the same query, and it finds words with the index's analyzer:
+
+```sql
+SELECT id, bm25_highlight(body, 'lazy fox') AS marked
+FROM docs ORDER BY bm25_distance(body, 'lazy fox') LIMIT 10;
+```
+
+The rest of the text is HTML-escaped (`&`, `<`, `>`, `"` and `'`), so the
+marks are the only tags, and the whole document is returned. A `~` word is
+not marked.
+
 `DOC(n)` is text of up to `n` bytes of UTF-8, `n` from 1 to 16303. The
 extension keeps DOC values in its own column store, in fixed-size records
 of `n + 2` bytes, and the row holds a reference to the value. Choose `n`
@@ -103,10 +117,16 @@ The bm25 index keys its documents by those column references (the server
 maps a reference to its row) and keeps no copy of the text. The column
 store is the one vsql-vector uses for SVECTOR.
 
-## Filters
+## Query operators
+
+The ranked text of a `bm25_query()` value can use the operators of InnoDB's
+Boolean full-text search (`MATCH ... AGAINST (... IN BOOLEAN MODE)`). A
+plain string has no operators: `bm25_distance(body, '+1 nucleosome')`
+searches for the words "1" and "nucleosome", so text from a search box can
+go in as it is.
 
 ```sql
-SET @q = bm25_query('lazy fox', 'dog & !cat');
+SET @q = bm25_query('+lazy -cat >fox ~dog datab* "brown fox" +(car automobile)');
 SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
 
 -- or, from an application, the value as a parameter:
@@ -117,34 +137,58 @@ SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
 value"): the server converts the query to the column's type only from a
 literal, a parameter or a user variable.
 
-The ranked text and the filter read words differently. The ranked text
-(the second argument of `bm25_distance`, or the first of `bm25_query`)
-matches documents with any of its words, ranked so that documents with more
-of them score higher, as in Lucene and Elasticsearch by default and in the
-BEIR results above. In the filter, as in PostgreSQL's tsquery, a space means
-AND. To require all the words of the ranked text, repeat them in the filter:
-`bm25_query('lazy fox', 'lazy fox')`.
+| Operator | Meaning |
+|---|---|
+| `word` | Rows with the word rank higher |
+| `+word` | Only rows with the word |
+| `-word` | No rows with the word |
+| `>word`, `<word` | The word counts 1.5 times as much, or 1 / 1.5 times (MyISAM's factors) |
+| `~word` | The word counts against a row, -0.5 times as much; it adds no rows |
+| `word*` | Every word of the index that starts with `word`; more than 1024 such words, which count the words of deleted rows until a merge, fail the search, except after `-` |
+| `"a b c"` | The phrase |
+| `"a b"@N` | The words, in any order, within a run of N words: `@2` means next to each other |
+| `(a b)` | A group; an operator before it applies to the whole group |
 
-The first argument of `bm25_query` is ranked as usual; the second is a
-Boolean filter. The scan returns only the rows whose text matches the
-filter, still in score order and with the same scores, so `LIMIT` counts
-matching rows. A NULL filter is no filter. The filter syntax follows
-PostgreSQL's tsquery operators: `a & b`, `a | b`, `!a`, grouping, `a b`
-(both), `"a b c"` (phrase), `a <-> b` and `a <3> b` (word distance), and
-`datab*` (prefix). It is analyzed with the index's analyzer, like the
-indexed text. The filter narrows what the ranked query finds; it does not
-add rows the ranked query does not find.
+The text is read as InnoDB reads it. The characters `* ( ) + - < > ~ @` are
+operators wherever they are, so `well-known` means `well -known`. One
+operator applies to the next word, phrase or group. A group, like the whole
+query, matches a row that has all its `+` parts and none of its `-` parts,
+and, when it has no `+` part, one of its other parts. A query of only `-` or
+`~` words finds nothing.
 
-The index decides the whole filter from its postings, for each document
-whose score would enter the results, without reading any document: a phrase or word distance from the positions
-of its words, which the memtable and the segments keep. Scoring never reads
-positions. `bm25_status()` counts the documents a filter considered
+The index decides `+`, `-`, phrases and groups from its postings, for each
+document whose score would enter the results, without reading any document:
+a phrase from the positions of its words, which the memtable and the
+segments keep. `bm25_status()` counts the documents it considered
 (`filter.candidates`) and those it rejected (`filter.rejected_by_postings`).
 
-Only the way the filter reaches the scan is temporary
-(src/vef/query_value.h). The filter's evaluation over postings
-(src/index/text_index.cc) is meant to stay once the server can pass the
-filter as its own argument.
+On text that both split into the same words, these operators find the
+same rows as InnoDB's full-text search; the order differs, because the
+scores are BM25. The index's analyzer, not InnoDB's parser, splits the
+words, so text such as `fox's`, `red.fox` or `"e-mail"` can split
+differently. Where InnoDB stops
+with a syntax error, such as for two operators in a row or a `)` with no
+group, the search goes on: the last operator counts, and the rest is
+skipped. A group with no closing `)` ends with the text.
+
+Each word goes through the index's analyzer. `+the` requires nothing,
+because "the" is a stopword. With a stemming analyzer such as `english`,
+`word*` matches the words that start with the stem of `word`: `running*`
+matches the words that start with "run".
+
+One operator is not in MySQL, where it is a syntax error: `word@1` and
+`word@2` also match the words of the index that are at most 1 or 2 edits
+away, for misspellings. An edit is an inserted, deleted or changed
+character, or two adjacent characters swapped. Only words that start with
+the same character match, at most 50 of them. A word that `@` finds counts
+1 - edits / (length of the shorter word) times as much as the word itself,
+with the document frequency of the most common of them, as in Lucene's
+fuzzy query, so a rare misspelling does not score above the word itself.
+
+`word*` and `word@N` read every word of the index that starts with the same
+characters, so `s*` or `s@1` on a large index costs much more than a plain
+word. As in InnoDB, a proximity search that repeats a word, such as
+`"fox fox"@3`, is found by one "fox"; the phrase `"fox fox"` needs two.
 
 ## Maintenance (temporary interface)
 
@@ -157,6 +201,8 @@ SELECT bm25_indexes();          -- status of every loaded bm25 index (JSON)
 SELECT bm25_status('23:4');     -- one index, by id
 SELECT bm25_spill('23:4');      -- memtable to a segment, then merge
 SELECT bm25_merge('23:4');      -- merge as the policy asks
+SELECT bm25_spill_all();        -- spill every loaded index, one at a time;
+                                -- an index that fails gets {"id", "error"}
 ```
 
 An index's id is `tablespace:root page`; the tablespace is the table's

@@ -1,0 +1,50 @@
+# bm25_highlight(doc, query): the document as HTML, with the words that the
+# scan of the same query ranks by wrapped in <b> and </b>.
+
+INSTALL EXTENSION vsql_textsearch;
+
+CREATE TABLE docs (id INT PRIMARY KEY, body DOC(200));
+CREATE INDEX idx ON docs (body) USING EXTENDED(vsql_textsearch.bm25);
+INSERT INTO docs VALUES
+  (1, 'The quick brown Fox jumps over the lazy dog.'),
+  (2, 'Foxes & dogs'),
+  (3, 'nothing here');
+
+--echo # The words as the document has them, stemmed forms included.
+--echo # Expected: rows 2 and 1, every fox and dog marked
+SELECT id, bm25_highlight(body, 'fox dog') AS h
+FROM docs ORDER BY bm25_distance(body, 'fox dog') LIMIT 10;
+
+--echo # The ranked words of a bm25_query value; a ~ word lowers a score and
+--echo # is not marked. Expected: rows 2 and 1, only fox marked
+SET @q = bm25_query('fox ~dog');
+SELECT id, bm25_highlight(body, @q) AS h
+FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
+
+--echo # The result is HTML: the text is escaped, so the marks are the only
+--echo # tags. Expected: <b>fox</b> &lt;i&gt; &amp; &quot;a&quot; &#39;b&#39;
+CREATE TABLE esc (id INT PRIMARY KEY, body DOC(100));
+CREATE INDEX idx ON esc (body) USING EXTENDED(vsql_textsearch.bm25);
+INSERT INTO esc VALUES (1, 'fox <i> & "a" \'b\'');
+SELECT bm25_highlight(body, 'fox') AS h
+FROM esc ORDER BY bm25_distance(body, 'fox') LIMIT 1;
+DROP TABLE esc;
+
+--echo # NULL arguments give NULL
+SELECT id, bm25_highlight(body, NULL) AS h
+FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 1;
+
+--echo # Without a scan of the same query: error
+--error 3200
+SELECT bm25_highlight(body, 'fox') FROM docs WHERE id = 1;
+
+--echo # Overlapping n-grams merge into one mark. Expected: se<b>arch</b>ing
+CREATE TABLE ng (id INT PRIMARY KEY, body DOC(100));
+CREATE INDEX idx ON ng (body) USING EXTENDED(vsql_textsearch.bm25)
+  WITH (analyzer = 'ngram3');
+INSERT INTO ng VALUES (1, 'searching');
+SELECT bm25_highlight(body, 'arch') AS h
+FROM ng ORDER BY bm25_distance(body, 'arch') LIMIT 1;
+
+DROP TABLE docs, ng;
+UNINSTALL EXTENSION vsql_textsearch;

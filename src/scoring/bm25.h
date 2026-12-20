@@ -72,9 +72,10 @@ uint32_t decode_length(uint8_t norm);
 // so score(max tf, min norm) bounds the score of any document in a set.
 class TermScorer {
  public:
-  // count: how often the query contains the term.
+  // query_weight: how often the query contains the term, or more generally
+  // the factor the term's score is multiplied by.
   TermScorer(const Bm25Params &params, const CollectionStats &stats,
-             uint64_t doc_freq, uint32_t count = 1);
+             uint64_t doc_freq, double query_weight = 1.0);
 
   // 0 when tf is 0.
   double score(uint32_t tf, uint8_t norm) const {
@@ -86,7 +87,7 @@ class TermScorer {
   double weight() const { return weight_; }
 
  private:
-  double weight_;  // count * IDF * (k1 + 1)
+  double weight_;  // query_weight * IDF * (k1 + 1)
   std::array<double, 256> length_factor_;  // K(d) for each norm byte
 };
 

@@ -49,6 +49,25 @@ std::string creation_error(std::string_view name_or_spec) {
   return error;
 }
 
+// The text each token came from, by its byte offsets.
+std::vector<std::string> sources(const Analyzer &analyzer,
+                                 std::string_view text) {
+  std::vector<std::string> out;
+  analyzer.analyze(text, [&](const Token &t) {
+    out.emplace_back(text.substr(t.start, t.end - t.start));
+  });
+  return out;
+}
+
+TEST(AnalyzerTest, TokensKnowWhereTheyCameFrom) {
+  EXPECT_EQ(sources(*make("english"), "The Quick-brown FOXES' café"),
+            (Terms{"Quick", "brown", "FOXES", "café"}));
+  EXPECT_EQ(sources(*make("whitespace"), "  a\tbb  ccc "),
+            (Terms{"a", "bb", "ccc"}));
+  EXPECT_EQ(sources(*make("ngram2"), "abc 中文字"),
+            (Terms{"ab", "bc", "中文", "文字"}));
+}
+
 // These strings are recorded in every index built with these analyzers; a
 // change here means existing indexes no longer match, so each must come with
 // a version bump.

@@ -1,0 +1,208 @@
+# Operators in the ranked text of a bm25_query() value, as in InnoDB's
+# Boolean full-text search: +word, -word, >word, <word, ~word, word*,
+# "phrase", "phrase"@N and (group), and word@N for close spellings. A plain
+# string has no operators. The server converts the query argument to the
+# column's type (DOC) only from a literal, a parameter or a user variable,
+# not from a function call, so a bm25_query() value goes through a user
+# variable or a parameter.
+
+INSTALL EXTENSION vsql_textsearch;
+
+CREATE TABLE docs (id INT PRIMARY KEY, body DOC(200));
+CREATE INDEX idx ON docs (body) USING EXTENDED(vsql_textsearch.bm25);
+INSERT INTO docs VALUES
+  (1, 'the red fox'), (2, 'a lazy dog'), (3, 'the red dog'),
+  (4, 'a colour chart'), (5, 'a color chart'), (6, 'a red car'),
+  (7, 'an automobile');
+
+--echo # Without operators every row with a word matches. Expected: 3, 2, 1, 6
+SELECT id FROM docs ORDER BY bm25_distance(body, 'red dog') LIMIT 10;
+
+--echo # A plain string reads + and - as text. Expected: 3, 2, 1, 6
+SELECT id FROM docs ORDER BY bm25_distance(body, '+red -dog') LIMIT 10;
+
+--echo # +red: only rows with red. Expected: 3, 1, 6
+SET @q = bm25_query('+red dog');
+SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
+
+--echo # +red -dog: red without dog. Expected: 1, 6
+SET @q = bm25_query('+red -dog');
+SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
+
+--echo # >fox counts 1.5 times. Expected: 1.5
+SET @q = bm25_query('>fox');
+SELECT ROUND(
+  (SELECT -bm25_distance(body, @q) FROM docs
+   ORDER BY bm25_distance(body, @q) LIMIT 1) /
+  (SELECT -bm25_distance(body, 'fox') FROM docs
+   ORDER BY bm25_distance(body, 'fox') LIMIT 1), 6) AS ratio;
+
+--echo # red ~dog: rows with dog rank lower but stay. Expected: 1, 6, 3
+SET @q = bm25_query('red ~dog');
+SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
+
+--echo # col*: words that start with col. Expected: 4 and 5
+SET @q = bm25_query('col*');
+--sorted_result
+SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
+
+--echo # "red dog": the phrase only. Expected: 3
+SET @q = bm25_query('"red dog"');
+SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
+
+--echo # +red +(car automobile): red and one of the group. Expected: 6
+SET @q = bm25_query('+red +(car automobile)');
+SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
+
+--echo # "dog red"@3: both words in any order within a run of 3. Expected: 3
+SET @q = bm25_query('"dog red"@3');
+SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
+
+--echo # Operators count inside a word: red-dog is red -dog. Expected: 1, 6
+SET @q = bm25_query('red-dog');
+SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
+
+--echo # color@1 also finds colour, one edit away, below color. Expected: 5, 4
+SET @q = bm25_query('color@1');
+SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
+
+--echo # bm25_score and bm25_distance give the scan's scores, ~ included.
+--echo # Expected: 1, 6, 3, all same = 1
+SET @q = bm25_query('red ~dog');
+SELECT id,
+  ABS(bm25_score(id, @q) + bm25_distance(body, @q)) < 1e-9 AS same
+FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
+
+--echo # Only - or ~ words find nothing, as in MySQL. Expected: nothing, twice
+SET @q = bm25_query('~dog');
+SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
+SET @q = bm25_query('-dog ~red');
+SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
+
+DROP TABLE docs;
+
+--echo #
+--echo # How the operators reach the scan, and where the index decides them
+--echo #
+
+CREATE TABLE docs (id INT PRIMARY KEY, body DOC(200),
+  INDEX idx (body) USING EXTENDED(vsql_textsearch.bm25)
+  WITH (analyzer = 'simple'));
+INSERT INTO docs VALUES
+  (1, 'the quick brown fox jumps over the lazy dog'),
+  (2, 'a fox and a dog'),
+  (3, 'the lazy fox sleeps'),
+  (4, 'fox fox fox'),
+  (5, 'a brown dog'),
+  (6, 'foxes and foxgloves');
+
+--echo # The scan serves a query with operators
+SET @q = bm25_query('+dog fox');
+--replace_regex /\(cost=[0-9.e+-]+ rows=[0-9.e+-]+\)/(cost=COST rows=ROWS)/
+EXPLAIN FORMAT=TREE
+SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
+
+--echo # LIMIT counts matching rows. Expected: 2
+SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 1;
+
+--echo # + narrows the rows and keeps their scores: each row's score is its
+--echo # score for 'dog fox'. Expected: 2, 1, 5, all same = 1
+SELECT o.id, o.d = p.d AS same
+FROM (SELECT id, bm25_distance(body, @q) AS d FROM docs
+      ORDER BY bm25_distance(body, @q) LIMIT 10) AS o
+JOIN (SELECT id, bm25_distance(body, 'dog fox') AS d FROM docs
+      ORDER BY bm25_distance(body, 'dog fox') LIMIT 10) AS p USING (id)
+ORDER BY o.d;
+
+--echo # A query of no words, or only stopwords, finds nothing. Expected:
+--echo # nothing, twice
+SET @q = bm25_query('');
+SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
+CREATE TABLE en (id INT PRIMARY KEY, body DOC(200),
+  INDEX idx (body) USING EXTENDED(vsql_textsearch.bm25)
+  WITH (analyzer = 'english'));
+INSERT INTO en VALUES (1, 'the fox');
+SET @q = bm25_query('+the');
+SELECT id FROM en ORDER BY bm25_distance(body, @q) LIMIT 10;
+DROP TABLE en;
+SET @q = bm25_query('+dog fox');
+
+--echo # A prepared statement with the query as a parameter. Expected: 2, 1, 5
+PREPARE s FROM 'SELECT id FROM docs ORDER BY bm25_distance(body, ?) LIMIT 10';
+EXECUTE s USING @q;
+SET @q = bm25_query('fox -dog');
+--echo # Expected: 4, 3
+EXECUTE s USING @q;
+DEALLOCATE PREPARE s;
+
+--echo # Phrases, proximity and prefixes, from the positions in the memtable
+--echo # and then in a segment. Expected each time: 1; 1; nothing; 1, 3
+let $phrases = 2;
+while ($phrases) {
+  SET @q = bm25_query('fox +"lazy dog"');
+  SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
+  SET @q = bm25_query('fox +"fox brown"@2');
+  SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
+  --echo # All the words, but not in the phrase's order
+  SET @q = bm25_query('fox +"dog lazy"');
+  SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
+  SET @q = bm25_query('fox +(slee* jump*)');
+  --sorted_result
+  SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
+  if ($phrases == 2) {
+    SELECT j.id INTO @id
+    FROM JSON_TABLE(bm25_indexes(), '$[*]'
+                    COLUMNS (id VARCHAR(64) PATH '$.id',
+                             space BIGINT PATH '$.space')) AS j
+    JOIN information_schema.INNODB_TABLES AS t ON t.SPACE = j.space
+    WHERE t.NAME = 'test/docs';
+    --disable_result_log
+    SELECT bm25_spill(@id);
+    --enable_result_log
+    --echo # Spilled to a segment
+    SELECT JSON_LENGTH(bm25_status(@id), '$.segments') AS segments,
+           JSON_EXTRACT(bm25_status(@id), '$.memtable') AS memtable;
+  }
+  dec $phrases;
+}
+
+--echo # The query cannot be a function call: the server does not convert one
+--echo # to the column's type
+--error ER_VILLAGESQL_GENERIC_ERROR
+SELECT id FROM docs
+ORDER BY bm25_distance(body, bm25_query('+dog fox')) LIMIT 10;
+DROP TABLE docs;
+
+--echo # A prefix of more than 1024 words of the index fails, rather than
+--echo # cut its rows short; the reason is in the server error log
+call mtr.add_suppression("matches more than 1024 words of the index");
+CREATE TABLE many (id INT PRIMARY KEY, body DOC(16000),
+  INDEX idx (body) USING EXTENDED(vsql_textsearch.bm25)
+  WITH (analyzer = 'simple'));
+SET SESSION cte_max_recursion_depth = 2000;
+SET SESSION group_concat_max_len = 100000;
+SELECT GROUP_CONCAT(CONCAT('zq', 10000 + n) SEPARATOR ' ') INTO @t
+FROM (WITH RECURSIVE s(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM s
+                             WHERE n < 1024) SELECT n FROM s) AS t;
+INSERT INTO many VALUES (1, @t);
+SET @q = bm25_query('zq*');
+--error ER_VILLAGESQL_GENERIC_ERROR
+SELECT id FROM many ORDER BY bm25_distance(body, @q) LIMIT 10;
+--echo # Expected: 1
+SET @q = bm25_query('zq100*');
+SELECT id FROM many ORDER BY bm25_distance(body, @q) LIMIT 10;
+--echo # A - prefix only matches, so it has no limit. Expected: 2
+INSERT INTO many VALUES (2, 'zz top');
+SET @q = bm25_query('zz -zq*');
+SELECT id FROM many ORDER BY bm25_distance(body, @q) LIMIT 10;
+DROP TABLE many;
+
+--echo # The operators' words are analyzed like the indexed text. Expected: 1
+CREATE TABLE en (id INT PRIMARY KEY, body DOC(200),
+  INDEX idx (body) USING EXTENDED(vsql_textsearch.bm25)
+  WITH (analyzer = 'english'));
+INSERT INTO en VALUES (1, 'Running foxes jumped'), (2, 'A fox runs');
+SET @q = bm25_query('fox +jumping +running');
+SELECT id FROM en ORDER BY bm25_distance(body, @q) LIMIT 10;
+DROP TABLE en;
+UNINSTALL EXTENSION vsql_textsearch;

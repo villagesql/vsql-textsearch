@@ -1,0 +1,46 @@
+# The operators of a bm25_query() value find the same rows as InnoDB's
+# Boolean full-text search (MATCH ... AGAINST (... IN BOOLEAN MODE)) on the
+# same text. Only the rows are compared: the scores differ. The texts avoid
+# InnoDB's stopwords and words under its 3-character minimum, and the bm25
+# index uses the simple analyzer, which does not stem, as InnoDB does not.
+# As in InnoDB, "fox fox"@N is found by a single fox.
+
+INSTALL EXTENSION vsql_textsearch;
+
+CREATE TABLE docs (id INT PRIMARY KEY, body DOC(200));
+CREATE INDEX idx ON docs (body) USING EXTENDED(vsql_textsearch.bm25)
+  WITH (analyzer = 'simple');
+CREATE TABLE ft (id INT PRIMARY KEY, body VARCHAR(200), FULLTEXT (body))
+  ENGINE=InnoDB;
+INSERT INTO ft VALUES
+  (1, 'red fox jumps'), (2, 'lazy dog sleeps'), (3, 'red dog barks'),
+  (4, 'colour chart'), (5, 'color chart'), (6, 'red car parked'),
+  (7, 'automobile shop'), (8, 'red big brown fox'),
+  (9, 'fox seen near red barn'), (10, 'well known chart'),
+  (11, 'known well'), (12, 'email server mail'), (13, 'fox and fox again');
+INSERT INTO docs SELECT id, body FROM ft;
+
+--echo # Expected: same = 1 on every row
+let $queries = '+red dog','+red -dog','red ~dog','col*','"red dog"',
+  '+red +(car automobile)','-dog','~dog','red -(fox car)','+(fox dog) -lazy',
+  'well-known','chart -well','"red fox"@1','"red fox"@2','"red fox"@3',
+  '"red fox"@4','"fox red"@3','+ red','red >dog','e-mail','+red fox*',
+  '(red (fox -big))','"fox fox"@2','"fox fox"@3','"fox fox"@4';
+let $n = 25;
+let $i = 0;
+--disable_query_log
+while ($i < $n) {
+  inc $i;
+  eval SELECT ELT($i, $queries) INTO @t;
+  SET @q = bm25_query(@t);
+  SELECT @t AS query, bm25, innodb, bm25 <=> innodb AS same FROM
+    (SELECT (SELECT GROUP_CONCAT(id ORDER BY id) FROM
+              (SELECT id FROM docs ORDER BY bm25_distance(body, @q)
+               LIMIT 20) AS x) AS bm25,
+            (SELECT GROUP_CONCAT(id ORDER BY id) FROM ft
+             WHERE MATCH(body) AGAINST (@t IN BOOLEAN MODE)) AS innodb) AS r;
+}
+--enable_query_log
+
+DROP TABLE docs, ft;
+UNINSTALL EXTENSION vsql_textsearch;

@@ -17,6 +17,7 @@
 #ifndef VTS_ANALYSIS_TOKEN_H
 #define VTS_ANALYSIS_TOKEN_H
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string_view>
@@ -33,6 +34,10 @@ struct Token {
   // produces, then 1, 2, ... Filters that drop a token leave a gap, so phrase
   // matching never joins words that were separated by a dropped one.
   uint32_t position;
+  // Bytes [start, end) of the text the token came from, before any filter
+  // changed it.
+  size_t start;
+  size_t end;
 };
 
 // Non-owning reference to a callable, for callbacks that do not outlive the

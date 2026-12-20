@@ -491,20 +491,12 @@ bool begin(StorageCtx *ctx, const Index &index, MtrCtx::Ref /*mctx*/,
   if (c == nullptr) return fail(err, err_len, "out of memory");
   // The server converts the query to the column's type, DOC.
   std::string_view value;
-  QueryValue parts;
-  if (!key_doc_text(key[0].data, key[0].length, &value) ||
-      !decode_query_value(value, &parts)) {
+  if (!key_doc_text(key[0].data, key[0].length, &value)) {
     return fail(err, err_len, "invalid query in the scan key");
   }
+  const QueryValue parts = decode_query_value(value);
   c->query = std::string(parts.text);
   c->locking = scan_desc.needs_trx_ref();
-  // The filter, decided from postings in the scan.
-  std::optional<query::BooleanQuery> filter;
-  if (parts.filter) {
-    std::string error;
-    filter = query::BooleanQuery::parse(*bi->analyzer, *parts.filter, &error);
-    if (!filter) return fail(err, err_len, "filter: %s", error.c_str());
-  }
 
   // An exact limit is all the server reads. Otherwise rows past the limit
   // may be filtered out, so start larger; the scan computes more as needed.
@@ -518,12 +510,12 @@ bool begin(StorageCtx *ctx, const Index &index, MtrCtx::Ref /*mctx*/,
     batch = std::min(std::max(limit, kDefaultBatch), kMaxBatch);
   }
   c->scan = bi->text->scan(c->query, scan_desc.read_view(), c->oracle, batch,
-                           filter ? &*filter : nullptr);
+                           /*filter=*/nullptr, parts.operators);
 
   ScoringEntry entry;
   entry.id = tl_next_scoring_id++;
   entry.index = bi;
-  entry.query = c->query;
+  entry.query = scoring_key(parts);
   entry.analyzer = bi->analyzer;
   entry.params = bi->text->options().bm25;
   entry.stats = c->scan->stats();
@@ -628,8 +620,16 @@ void end(Index::Cursor *cursor) {
   *cursor = nullptr;
 }
 
-bool standalone_score(std::string_view doc, std::string_view query,
-                      double *score, std::string *error) {
+namespace {
+
+// The open scan of query, for a function that reads a document: function
+// is its name, for the error messages. nullptr, with *error set, if there
+// is none, or if scans of two indexes with that query are open: their
+// statistics and analyzers differ, and the document does not say which
+// index it is from.
+const ScoringEntry *scan_for_document(std::string_view query,
+                                      const char *function,
+                                      std::string *error) {
   const ScoringEntry *entry = nullptr;
   for (auto it = tl_scoring.rbegin(); it != tl_scoring.rend(); ++it) {
     if (it->query == query) {
@@ -638,22 +638,30 @@ bool standalone_score(std::string_view doc, std::string_view query,
     }
   }
   if (entry == nullptr) {
-    *error =
-        "bm25_distance() needs the index statistics: use it in a query "
-        "ordered by bm25_distance() on a bm25-indexed column, with the same "
-        "query text";
-    return false;
+    *error = std::string(function) +
+             " needs the index statistics: use it in a query ordered by "
+             "bm25_distance() on a bm25-indexed column, with the same query "
+             "text";
+    return nullptr;
   }
-  // The scans of two indexes with this query text have different
-  // statistics, and the document does not say which index it is from.
   for (const ScoringEntry &e : tl_scoring) {
     if (e.query == query && e.index != entry->index) {
-      *error =
-          "bm25_distance() cannot tell which index's statistics to use: "
-          "scans of two bm25 indexes with the same query text are open";
-      return false;
+      *error = std::string(function) +
+               " cannot tell which index's statistics to use: scans of two "
+               "bm25 indexes with the same query text are open";
+      return nullptr;
     }
   }
+  return entry;
+}
+
+}  // namespace
+
+bool standalone_score(std::string_view doc, std::string_view query,
+                      double *score, std::string *error) {
+  const ScoringEntry *entry =
+      scan_for_document(query, "bm25_distance()", error);
+  if (entry == nullptr) return false;
 
   std::map<std::string, uint32_t, std::less<>> tf;
   uint32_t length = 0;
@@ -671,10 +679,70 @@ bool standalone_score(std::string_view doc, std::string_view query,
     if (it == tf.end()) continue;
     const scoring::TermScorer scorer(entry->params, entry->stats,
                                      entry->doc_freq[i],
-                                     entry->terms[i].count);
+                                     entry->terms[i].weight);
     sum += scorer.score(it->second, scoring::encode_length(length));
   }
   *score = sum;
+  return true;
+}
+
+bool highlight(std::string_view doc, std::string_view query, std::string *out,
+               std::string *error) {
+  const ScoringEntry *entry =
+      scan_for_document(query, "bm25_highlight()", error);
+  if (entry == nullptr) return false;
+  // The byte ranges of the matching words; overlapping or touching ranges
+  // (n-grams) merge into one.
+  std::vector<std::pair<size_t, size_t>> ranges;
+  entry->analyzer->analyze(doc, [&](const analysis::Token &t) {
+    for (const query::QueryTerm &qt : entry->terms) {
+      // A ~ word lowers the score; it is not a match.
+      if (qt.weight > 0 && qt.term == t.term) {
+        ranges.emplace_back(t.start, t.end);
+        return;
+      }
+    }
+  });
+  std::sort(ranges.begin(), ranges.end());
+  // HTML: the text is escaped, so that the marks are the only tags.
+  auto append = [out](std::string_view text) {
+    for (const char c : text) {
+      switch (c) {
+        case '&':
+          out->append("&amp;");
+          break;
+        case '<':
+          out->append("&lt;");
+          break;
+        case '>':
+          out->append("&gt;");
+          break;
+        case '"':
+          out->append("&quot;");
+          break;
+        case '\'':
+          out->append("&#39;");
+          break;
+        default:
+          out->push_back(c);
+      }
+    }
+  };
+  out->clear();
+  size_t pos = 0;
+  for (size_t i = 0; i < ranges.size();) {
+    const size_t start = ranges[i].first;
+    size_t end = ranges[i].second;
+    for (i++; i < ranges.size() && ranges[i].first <= end; i++) {
+      end = std::max(end, ranges[i].second);
+    }
+    append(doc.substr(pos, start - pos));
+    out->append("<b>");
+    append(doc.substr(start, end - start));
+    out->append("</b>");
+    pos = end;
+  }
+  append(doc.substr(pos));
   return true;
 }
 
@@ -814,6 +882,40 @@ bool spill_index(std::string_view id, std::string *json, std::string *error) {
 bool merge_index(std::string_view id, std::string *json, std::string *error) {
   return with_index(
       id, [](vix::TextIndex &t) { return t.merge(); }, json, error);
+}
+
+std::string spill_all_indexes() {
+  std::vector<std::string> ids;
+  {
+    std::lock_guard lock(g_registry_mutex);
+    for (const auto &[id, bi] : g_registry) {
+      if (bi->text != nullptr) ids.push_back(id);
+    }
+  }
+  // Each index is looked up again, under the mutex that keeps it loaded
+  // while it spills, so one dropped meanwhile is skipped.
+  std::string out = "[";
+  bool first = true;
+  for (const std::string &id : ids) {
+    std::lock_guard lock(g_registry_mutex);
+    const auto it = g_registry.find(id);
+    if (it == g_registry.end() || it->second->text == nullptr) continue;
+    // One index that fails does not stop the others; its entry says why.
+    const vix::Status s = it->second->text->spill();
+    if (!first) out += ", ";
+    first = false;
+    if (s.is_ok()) {
+      out += status_json(it->first, *it->second);
+    } else {
+      out += "{\"id\": ";
+      json_string(&out, id);
+      out += ", \"error\": ";
+      json_string(&out, s.message());
+      out += "}";
+    }
+  }
+  out += "]";
+  return out;
 }
 
 }  // namespace vts::vef

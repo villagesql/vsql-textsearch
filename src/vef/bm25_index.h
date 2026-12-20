@@ -198,6 +198,12 @@ void end(Index::Cursor *cursor);
 bool standalone_score(std::string_view doc, std::string_view query,
                       double *score, std::string *error);
 
+// doc as HTML, with each word the scan of query ranks by wrapped in <b> and
+// </b>, the words found with the index's analyzer, and the text escaped.
+// Needs an open scan of the same query, as standalone_score() does.
+bool highlight(std::string_view doc, std::string_view query, std::string *out,
+               std::string *error);
+
 // The score an open bm25 scan with this query text returned for the row with
 // this primary key (an integer key of at most 8 bytes). False, with *error
 // set, when no open scan returned it, or scans of two indexes did.
@@ -220,6 +226,10 @@ bool index_status(std::string_view id, std::string *json, std::string *error);
 bool spill_index(std::string_view id, std::string *json, std::string *error);
 // Merges until the policy asks for no more merges, then returns the status.
 bool merge_index(std::string_view id, std::string *json, std::string *error);
+// Spills every loaded index, one at a time, then returns their statuses as
+// a JSON array. An index dropped meanwhile is left out; one whose spill
+// failed has {"id", "error"} in place of its status.
+std::string spill_all_indexes();
 
 }  // namespace vts::vef
 

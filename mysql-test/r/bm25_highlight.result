@@ -1,0 +1,51 @@
+INSTALL EXTENSION vsql_textsearch;
+CREATE TABLE docs (id INT PRIMARY KEY, body DOC(200));
+CREATE INDEX idx ON docs (body) USING EXTENDED(vsql_textsearch.bm25);
+INSERT INTO docs VALUES
+(1, 'The quick brown Fox jumps over the lazy dog.'),
+(2, 'Foxes & dogs'),
+(3, 'nothing here');
+# The words as the document has them, stemmed forms included.
+# Expected: rows 2 and 1, every fox and dog marked
+SELECT id, bm25_highlight(body, 'fox dog') AS h
+FROM docs ORDER BY bm25_distance(body, 'fox dog') LIMIT 10;
+id	h
+2	<b>Foxes</b> &amp; <b>dogs</b>
+1	The quick brown <b>Fox</b> jumps over the lazy <b>dog</b>.
+# The ranked words of a bm25_query value; a ~ word lowers a score and
+# is not marked. Expected: rows 2 and 1, only fox marked
+SET @q = bm25_query('fox ~dog');
+SELECT id, bm25_highlight(body, @q) AS h
+FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
+id	h
+2	<b>Foxes</b> &amp; dogs
+1	The quick brown <b>Fox</b> jumps over the lazy dog.
+# The result is HTML: the text is escaped, so the marks are the only
+# tags. Expected: <b>fox</b> &lt;i&gt; &amp; &quot;a&quot; &#39;b&#39;
+CREATE TABLE esc (id INT PRIMARY KEY, body DOC(100));
+CREATE INDEX idx ON esc (body) USING EXTENDED(vsql_textsearch.bm25);
+INSERT INTO esc VALUES (1, 'fox <i> & "a" \'b\'');
+SELECT bm25_highlight(body, 'fox') AS h
+FROM esc ORDER BY bm25_distance(body, 'fox') LIMIT 1;
+h
+<b>fox</b> &lt;i&gt; &amp; &quot;a&quot; &#39;b&#39;
+DROP TABLE esc;
+# NULL arguments give NULL
+SELECT id, bm25_highlight(body, NULL) AS h
+FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 1;
+id	h
+2	NULL
+# Without a scan of the same query: error
+SELECT bm25_highlight(body, 'fox') FROM docs WHERE id = 1;
+ERROR HY000: VDF error in function 'bm25_highlight': bm25_highlight() needs the index statistics: use it in a query ordered by bm25_distance() on a bm25-indexed column, with the same query text
+# Overlapping n-grams merge into one mark. Expected: se<b>arch</b>ing
+CREATE TABLE ng (id INT PRIMARY KEY, body DOC(100));
+CREATE INDEX idx ON ng (body) USING EXTENDED(vsql_textsearch.bm25)
+WITH (analyzer = 'ngram3');
+INSERT INTO ng VALUES (1, 'searching');
+SELECT bm25_highlight(body, 'arch') AS h
+FROM ng ORDER BY bm25_distance(body, 'arch') LIMIT 1;
+h
+se<b>arch</b>ing
+DROP TABLE docs, ng;
+UNINSTALL EXTENSION vsql_textsearch;

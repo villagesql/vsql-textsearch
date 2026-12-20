@@ -108,6 +108,20 @@ class TextIndexTest : public ::testing::TestWithParam<size_t> {
     return out;
   }
 
+  // The same, with the query's operators.
+  std::vector<Hit> search_ops(std::string_view query, ReadView view) {
+    std::unique_ptr<Scan> scan = index_->scan(query, view, 100, nullptr, true);
+    std::vector<Hit> hits = all_hits(*scan);
+    expect_ranked(hits);
+    return hits;
+  }
+
+  std::vector<std::string> pks_ops(std::string_view query, ReadView view) {
+    std::vector<std::string> out;
+    for (const Hit &h : search_ops(query, view)) out.push_back(h.pk);
+    return out;
+  }
+
   // Under a read view taken now.
   std::vector<std::string> pks_now(std::string_view query) {
     return pks(query, oracle_.read_view().get());
@@ -181,6 +195,156 @@ TEST_P(TextIndexTest, RepeatedQueryTermCountsTwice) {
   ASSERT_EQ(once.size(), 1u);
   ASSERT_EQ(twice.size(), 1u);
   EXPECT_EQ(twice[0].score, 2 * once[0].score);
+}
+
+TEST_P(TextIndexTest, GreaterAndLessWeighAWordAsMySqlDoes) {
+  commit_insert("a", "red fox");
+  commit_insert("b", "lazy dog");
+  const auto view = oracle_.read_view();
+  const std::vector<Hit> once = search("fox", view.get());
+  const std::vector<Hit> more = search_ops(">fox", view.get());
+  const std::vector<Hit> less = search_ops("<fox", view.get());
+  ASSERT_EQ(once.size(), 1u);
+  ASSERT_EQ(more.size(), 1u);
+  ASSERT_EQ(less.size(), 1u);
+  EXPECT_DOUBLE_EQ(more[0].score, 1.5 * once[0].score);
+  EXPECT_DOUBLE_EQ(less[0].score, once[0].score / 1.5);
+}
+
+TEST_P(TextIndexTest, RequiredWordKeepsOnlyDocumentsWithIt) {
+  commit_insert("a", "red fox");
+  commit_insert("b", "lazy dog");
+  commit_insert("c", "red dog");
+  const auto view = oracle_.read_view();
+  EXPECT_EQ(pks("red dog", view.get()),
+            (std::vector<std::string>{"c", "a", "b"}));
+  // Same scores, without b.
+  std::vector<Hit> all = search("red dog", view.get());
+  std::vector<Hit> required = search_ops("+red dog", view.get());
+  std::erase_if(all, [](const Hit &h) { return h.pk == "b"; });
+  EXPECT_EQ(test::pk_scores(required), test::pk_scores(all));
+  // A required word the index lacks leaves nothing.
+  EXPECT_TRUE(pks_ops("+zebra dog", view.get()).empty());
+  // A required group needs one of its words.
+  EXPECT_EQ(pks_ops("+(zebra fox)", view.get()),
+            (std::vector<std::string>{"a"}));
+  EXPECT_EQ(pks_ops("+red +(fox lazy)", view.get()),
+            (std::vector<std::string>{"a"}));
+}
+
+TEST_P(TextIndexTest, ExcludedWordRemovesDocumentsWithIt) {
+  commit_insert("a", "red fox");
+  commit_insert("b", "lazy dog");
+  commit_insert("c", "red dog");
+  const auto view = oracle_.read_view();
+  EXPECT_EQ(pks_ops("red -fox", view.get()), (std::vector<std::string>{"c"}));
+  EXPECT_EQ(pks_ops("red dog -(fox lazy)", view.get()),
+            (std::vector<std::string>{"c"}));
+  // Excluded words alone find nothing, as in MySQL.
+  EXPECT_TRUE(pks_ops("-dog", view.get()).empty());
+}
+
+TEST_P(TextIndexTest, NegatedWordLowersTheScore) {
+  commit_insert("a", "red fox");
+  commit_insert("b", "lazy dog");
+  commit_insert("c", "red dog");
+  commit_insert("d", "red cat");
+  const auto view = oracle_.read_view();
+  // c ranks last, but stays.
+  EXPECT_EQ(pks_ops("red ~dog", view.get()),
+            (std::vector<std::string>{"a", "d", "c"}));
+  // A ~ word alone finds nothing: it adds no documents.
+  EXPECT_TRUE(pks_ops("~dog", view.get()).empty());
+  // Each score is red's minus half of dog's, the sum bm25_distance()
+  // computes from the scan's terms.
+  std::unique_ptr<Scan> scan =
+      index_->scan("red ~dog", view.get(), 100, nullptr, true);
+  ASSERT_EQ(scan->terms().size(), 2u);
+  EXPECT_EQ(scan->terms()[1].weight, -0.5);
+  const std::map<std::string, std::string> texts = {
+      {"a", "red fox"}, {"c", "red dog"}, {"d", "red cat"}};
+  for (const Hit &h : all_hits(*scan)) {
+    EXPECT_EQ(test::reference_score(*analyzer_, *scan, texts.at(h.pk)), h.score)
+        << h.pk;
+  }
+}
+
+TEST_P(TextIndexTest, PrefixAndPhraseMatchAsMySqlDoes) {
+  commit_insert("a", "red fox");
+  commit_insert("b", "folding chairs");
+  commit_insert("c", "fox red");
+  commit_insert("d", "lazy dog");
+  const auto view = oracle_.read_view();
+  EXPECT_EQ(pks_ops("fo*", view.get()).size(), 3u);
+  EXPECT_EQ(pks_ops("+fold* red", view.get()), (std::vector<std::string>{"b"}));
+  EXPECT_EQ(pks_ops("\"red fox\"", view.get()),
+            (std::vector<std::string>{"a"}));
+  // Next to each other, in any order: a and c.
+  EXPECT_EQ(pks_ops("\"red fox\"@2", view.get()).size(), 2u);
+  EXPECT_TRUE(pks_ops("\"red fox\"@1", view.get()).empty());
+  // c has the words, not the phrase.
+  EXPECT_EQ(pks_ops("dog \"red fox\"", view.get()),
+            (std::vector<std::string>{"a", "d"}));
+}
+
+TEST_P(TextIndexTest, FuzzyWordFindsCloseWordsBelowItself) {
+  commit_insert("a", "the colour red");
+  commit_insert("b", "the color red");
+  commit_insert("c", "the colder night");
+  commit_insert("d", "a lazy dog");
+  const auto view = oracle_.read_view();
+  EXPECT_EQ(pks("color", view.get()), (std::vector<std::string>{"b"}));
+  // colour is one edit away, colder two.
+  EXPECT_EQ(pks_ops("color@1", view.get()),
+            (std::vector<std::string>{"b", "a"}));
+  EXPECT_EQ(pks_ops("color@2", view.get()),
+            (std::vector<std::string>{"b", "a", "c"}));
+  // Close words share the word's document frequency, so a misspelling
+  // scores below the word.
+  std::unique_ptr<Scan> scan =
+      index_->scan("colr@1", view.get(), 100, nullptr, true);
+  ASSERT_EQ(scan->terms().size(), 2u);
+  EXPECT_EQ(scan->terms()[0].term, "colr");
+  EXPECT_EQ(scan->terms()[1].term, "color");
+  EXPECT_EQ(scan->doc_freq(0), scan->doc_freq(1));
+  EXPECT_EQ(pks_ops("colr@1", view.get()), (std::vector<std::string>{"b"}));
+  // The first character must match.
+  EXPECT_TRUE(pks_ops("xolor@1", view.get()).empty());
+}
+
+TEST_P(TextIndexTest, PrefixOfTooManyWordsFails) {
+  std::string text;
+  for (int i = 0; i < 1025; i++) text += "zq" + std::to_string(10000 + i) + " ";
+  commit_insert("a", text);
+  commit_insert("b", "zz top");
+  std::string limit;
+  for (int i = 0; i < 1024; i++) limit += "zr" + std::to_string(i) + " ";
+  commit_insert("c", limit);
+  const auto view = oracle_.read_view();
+  // 1024 words: the limit itself works.
+  EXPECT_EQ(pks_ops("zr*", view.get()), (std::vector<std::string>{"c"}));
+  // A - prefix only matches, so it has no limit.
+  EXPECT_EQ(pks_ops("zz -zq*", view.get()), (std::vector<std::string>{"b"}));
+  // 1025 words: the query fails rather than cut the rows short.
+  std::unique_ptr<Scan> scan =
+      index_->scan("zq*", view.get(), 100, nullptr, true);
+  Hit hit;
+  bool eof = false;
+  EXPECT_FALSE(scan->next(&hit, &eof).is_ok());
+  // Fewer words are fine: zq10000 to zq10099.
+  EXPECT_EQ(pks_ops("zq100*", view.get()), (std::vector<std::string>{"a"}));
+}
+
+TEST_P(TextIndexTest, PlainTextHasNoOperators) {
+  commit_insert("a", "red fox");
+  commit_insert("b", "lazy dog");
+  const auto view = oracle_.read_view();
+  EXPECT_EQ(pks("+zebra dog", view.get()), (std::vector<std::string>{"b"}));
+  EXPECT_EQ(pks("-dog", view.get()), (std::vector<std::string>{"b"}));
+  EXPECT_EQ(pks("fax@1", view.get()), (std::vector<std::string>{}));
+  const std::vector<Hit> plain = search(">fox@", view.get());
+  const std::vector<Hit> fox = search("fox", view.get());
+  EXPECT_EQ(test::pk_scores(plain), test::pk_scores(fox));
 }
 
 TEST_P(TextIndexTest, QueriesWithoutIndexedTermsFindNothing) {

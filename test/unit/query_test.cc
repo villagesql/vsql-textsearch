@@ -18,6 +18,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdio>
 #include <memory>
 #include <string>
 #include <vector>
@@ -66,11 +67,99 @@ class QueryTest : public testing::Test {
   std::unique_ptr<Analyzer> english_;
 };
 
-TEST_F(QueryTest, RankedTermsCountRepeats) {
-  EXPECT_EQ(ranked_terms(*english_, "The running dogs run"),
-            (std::vector<QueryTerm>{{"run", 2}, {"dog", 1}}));
-  EXPECT_TRUE(ranked_terms(*english_, "the of and").empty());
-  EXPECT_TRUE(ranked_terms(*english_, "").empty());
+// A parsed ranked query in short form: + or - for presence, *N for a
+// weight other than 1, word* and word@N for a word's own operators,
+// "a@0 b@1" for a phrase with its offsets, (...) for a group.
+std::string ranked(const RankedNode &node) {
+  std::string out;
+  if (node.presence == RankedNode::Presence::kRequired) out += '+';
+  if (node.presence == RankedNode::Presence::kExcluded) out += '-';
+  switch (node.kind) {
+    case RankedNode::Kind::kWord:
+      out += node.word.term;
+      if (node.word.prefix) out += '*';
+      if (node.word.max_edits > 0) {
+        out += '@' + std::to_string(node.word.max_edits);
+      }
+      break;
+    case RankedNode::Kind::kPhrase:
+      out += '"';
+      for (size_t i = 0; i < node.phrase.size(); i++) {
+        if (i > 0) out += ' ';
+        out +=
+            node.phrase[i].term + '@' + std::to_string(node.phrase[i].offset);
+      }
+      out += '"';
+      if (node.distance > 0) out += '@' + std::to_string(node.distance);
+      break;
+    case RankedNode::Kind::kGroup:
+      out += '(';
+      for (size_t i = 0; i < node.children.size(); i++) {
+        if (i > 0) out += ' ';
+        out += ranked(node.children[i]);
+      }
+      out += ')';
+  }
+  if (node.weight != 1.0) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "*%g", node.weight);
+    out += buf;
+  }
+  return out;
+}
+
+TEST_F(QueryTest, PlainTextHasNoOperators) {
+  EXPECT_EQ(ranked(parse_ranked(*english_, "The running dogs run", false)),
+            "(run dog run)");
+  EXPECT_EQ(
+      ranked(parse_ranked(*simple_, "+fox -dog >cat~1 (a b*) \"c d\"", false)),
+      "(fox dog cat 1 a b c d)");
+  EXPECT_EQ(ranked(parse_ranked(*english_, "the of and", false)), "()");
+}
+
+TEST_F(QueryTest, RankedOperatorsFollowInnoDb) {
+  auto q = [&](std::string_view text) {
+    return ranked(parse_ranked(*simple_, text, true));
+  };
+  EXPECT_EQ(q("+fox -dog cat"), "(+fox -dog cat)");
+  // > and < weigh by 1.5, ~ by -0.5, MyISAM's factors.
+  EXPECT_EQ(q(">fox <cat ~rat"), "(fox*1.5 cat*0.666667 rat*-0.5)");
+  // An operator applies to the next word, spaces or not; of two in a row
+  // (a syntax error in InnoDB) the last counts.
+  EXPECT_EQ(q("+ fox +>dog"), "(+fox dog*1.5)");
+  // Operator characters count anywhere, as InnoDB's lexer reads them.
+  EXPECT_EQ(q("well-known x>y c++"), "(well -known x y*1.5 c)");
+  EXPECT_EQ(q("e-mail*"), "(e -mail*)");
+  EXPECT_EQ(q("datab* \"lazy brown dog\" +(car automobile) -(a (b c))"),
+            "(datab* \"lazy@0 brown@1 dog@2\" +(car automobile) -(a (b c)))");
+  EXPECT_EQ(q("\"red fox\"@3 \"red\"@2"), "(\"red@0 fox@1\"@3 red)");
+  // word@N, not in MySQL: close spellings, at most 2 edits.
+  EXPECT_EQ(q("color@1 colr @ 2 fox@9 dog@"), "(color@1 colr@2 fox@2 dog)");
+  // A missing ) closes the group at the end; a stray ) or * is skipped.
+  EXPECT_EQ(q("+(fox dog"), "(+(fox dog))");
+  EXPECT_EQ(q("fox) * dog"), "(fox dog)");
+  // A one-word phrase is a word; a stopword drops out with its operator.
+  EXPECT_EQ(ranked(parse_ranked(*english_, "+\"dogs\" +the", true)), "(+dog)");
+}
+
+TEST_F(QueryTest, WithinDistance) {
+  EXPECT_TRUE(within_distance({{0}, {3}}, 4));
+  EXPECT_FALSE(within_distance({{0}, {3}}, 3));
+  EXPECT_FALSE(within_distance({{0}, {1}}, 1));
+  EXPECT_TRUE(within_distance({{10, 20}, {1, 17}, {19}}, 4));  // 17..20
+  EXPECT_FALSE(within_distance({{1}, {}}, 5));
+  // As in InnoDB, "fox fox"@N is found by one fox.
+  EXPECT_TRUE(within_distance({{4}, {4}}, 2));
+}
+
+TEST_F(QueryTest, EditDistance) {
+  EXPECT_EQ(edit_distance("fox", "fox", 2), 0u);
+  EXPECT_EQ(edit_distance("fox", "box", 2), 1u);
+  EXPECT_EQ(edit_distance("fox", "ofx", 2), 1u);  // a swap is one edit
+  EXPECT_EQ(edit_distance("fox", "fx", 2), 1u);
+  EXPECT_EQ(edit_distance("fox", "foxes", 2), 2u);
+  EXPECT_EQ(edit_distance("fox", "cat", 2), 3u);    // over the limit
+  EXPECT_EQ(edit_distance("café", "cafe", 2), 1u);  // code points
 }
 
 TEST_F(QueryTest, Operators) {

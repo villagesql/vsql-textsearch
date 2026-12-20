@@ -296,7 +296,7 @@ void Analyzer::analyze(std::string_view utf8, TokenSink out) const {
       if (!filter->apply(&term)) return;
     }
     if (term.empty() || term.size() > kMaxTermBytes) return;
-    out(Token{term, token.position});
+    out(Token{term, token.position, token.start, token.end});
   });
 }
 

@@ -26,6 +26,7 @@
 #include <set>
 #include <utility>
 
+#include "analysis/utf8.h"
 #include "scoring/wand.h"
 
 namespace vts::index {
@@ -33,6 +34,34 @@ namespace {
 
 // Segment bytes go to storage in appends of at most this size.
 constexpr size_t kAppendChunk = 1 << 20;
+
+// Most terms one fuzzy word matches, as Lucene's FuzzyQuery default.
+constexpr size_t kMaxFuzzyTerms = 50;
+// Most terms one word* may match. Each is a term of the search; past this,
+// the query fails, so that its rows are never cut short.
+constexpr size_t kMaxPrefixTerms = 1024;
+
+query::Node any_of(std::vector<query::Node> nodes) {
+  if (nodes.size() == 1) return std::move(nodes[0]);
+  query::Node n;
+  n.kind = query::Node::Kind::kOr;  // with no children, matches nothing
+  n.children = std::move(nodes);
+  return n;
+}
+
+query::Node all_of(std::vector<query::Node> nodes) {
+  if (nodes.size() == 1) return std::move(nodes[0]);
+  query::Node n;
+  n.kind = query::Node::Kind::kAnd;
+  n.children = std::move(nodes);
+  return n;
+}
+
+query::Node term_node(std::string term) {
+  query::Node n;
+  n.term = std::move(term);
+  return n;
+}
 
 }  // namespace
 
@@ -85,6 +114,32 @@ Status Scan::refill() {
       if (t.memtable != nullptr) leaves[l].push_back(t.memtable->cursor());
     }
   }
+  // The same for the ~ terms.
+  std::vector<std::vector<std::unique_ptr<scoring::PostingCursor>>> penalties(
+      penalty_sources_.size());
+  for (size_t i = 0; i < penalty_sources_.size(); i++) {
+    for (const auto &[segment, info] : penalty_sources_[i].segments) {
+      penalties[i].push_back(segment->cursor(info, &error));
+    }
+    if (penalty_sources_[i].memtable != nullptr) {
+      penalties[i].push_back(penalty_sources_[i].memtable->cursor());
+    }
+  }
+  // Adds the ~ terms' scores, which are below zero, after the others', in
+  // query order, as bm25_distance() adds them.
+  const auto penalize = [&](DocId doc, double score) {
+    for (size_t i = 0; i < penalties.size(); i++) {
+      for (const auto &c : penalties[i]) {
+        if (c->doc() < doc) c->advance(doc);
+        if (c->doc() == doc) {
+          score += penalty_scorers_[i].score(c->tf(), c->norm());
+          break;
+        }
+      }
+    }
+    return score;
+  };
+
   LeafProbe probe;
   probe.contains = [&leaves](size_t leaf, DocId doc) {
     bool found = false;
@@ -125,6 +180,7 @@ Status Scan::refill() {
     };
     scoring::TopKStats stats;
     scoring::wand::Search search(batch_, sources_.size(), accept, stats);
+    if (!penalties.empty()) search.adjust = penalize;
     std::vector<Segment::SearchTerm> part;
     for (size_t i = 0; i < segment_terms.size();) {
       const Segment *segment = segment_terms[i].first;
@@ -164,6 +220,7 @@ bool Scan::matches(const FilterNode &node, DocId doc,
       for (size_t i = 0; i < at.size(); i++) {
         if (!probe.positions(node.phrase_leaves[i], doc, &at[i])) return false;
       }
+      if (node.distance > 0) return query::within_distance(at, node.distance);
       for (const uint32_t start : at[0]) {
         bool all = true;
         for (size_t i = 1; i < at.size() && all; i++) {
@@ -921,6 +978,7 @@ Status TextIndex::compile_filter_locked(const query::Node &node, Scan *scan,
                                 &scan->filter_leaves_.back());
     }
     case query::Node::Kind::kPhrase:
+      out->distance = node.distance;
       for (const query::PhraseTerm &pt : node.phrase) {
         out->phrase_leaves.push_back(scan->filter_leaves_.size());
         out->phrase_offsets.push_back(pt.offset);
@@ -944,44 +1002,256 @@ Status TextIndex::compile_filter_locked(const query::Node &node, Scan *scan,
   return Status::error("unknown filter node");
 }
 
+Status TextIndex::fuzzy_terms_locked(
+    const std::string &term, uint32_t max_edits,
+    std::vector<std::pair<std::string, uint32_t>> *out) const {
+  size_t first = 0;
+  analysis::decode_utf8(term, &first);
+  const std::string_view prefix = std::string_view(term).substr(0, first);
+  std::set<std::pair<uint32_t, std::string>> found;
+  // Every term with the first character is a candidate. Most differ too
+  // much in length, which is cheap to see, to need the edit distance.
+  const size_t length = analysis::count_code_points(term);
+  auto consider = [&](std::string_view t) {
+    if (t == term) return;
+    const size_t n = analysis::count_code_points(t);
+    if ((n > length ? n - length : length - n) > max_edits) return;
+    const uint32_t edits = query::edit_distance(term, t, max_edits);
+    if (edits <= max_edits) found.emplace(edits, std::string(t));
+  };
+  for (const auto &segment : segments_) {
+    Status s = segment->lookup_prefix(
+        prefix, [&](std::string_view t, const TermInfo &) { consider(t); });
+    if (!s.is_ok()) return s;
+  }
+  for (const auto &[t, id] : term_ids_) {
+    if (t.starts_with(prefix)) consider(t);
+  }
+  for (const auto &[edits, t] : found) {
+    if (out->size() == kMaxFuzzyTerms) break;
+    out->emplace_back(t, edits);
+  }
+  return Status::ok();
+}
+
+Status TextIndex::prefix_terms_locked(const std::string &prefix,
+                                      std::vector<std::string> *out) const {
+  std::set<std::string, std::less<>> terms;
+  for (const auto &segment : segments_) {
+    Status s = segment->lookup_prefix(
+        prefix,
+        [&](std::string_view t, const TermInfo &) { terms.emplace(t); });
+    if (!s.is_ok()) return s;
+  }
+  for (const auto &[t, id] : term_ids_) {
+    if (t.starts_with(prefix)) terms.insert(t);
+  }
+  if (terms.size() > kMaxPrefixTerms) {
+    return Status::error(prefix + "* matches more than " +
+                         std::to_string(kMaxPrefixTerms) +
+                         " words of the index; use a longer prefix");
+  }
+  out->assign(terms.begin(), terms.end());
+  return Status::ok();
+}
+
 std::unique_ptr<Scan> TextIndex::scan(std::string_view query_text,
                                       ReadView read_view,
                                       const TrxOracle &oracle, size_t batch,
-                                      const query::BooleanQuery *filter) const {
+                                      const query::BooleanQuery *filter,
+                                      bool operators) const {
+  using query::RankedNode;
   std::unique_ptr<Scan> scan(
       new Scan(this, &oracle, read_view, std::max<size_t>(batch, 1)));
-  scan->terms_ = query::ranked_terms(*analyzer_, query_text);
+  const RankedNode root =
+      query::parse_ranked(*analyzer_, query_text, operators);
 
   std::shared_lock lock(mutex_);
   scan->stats_ = scoring::CollectionStats{live_docs_, live_length_};
-  if (filter != nullptr) {
-    scan->filter_.emplace();
-    if (filter->empty()) {
-      // No terms left (only stopwords): an OR of nothing, which matches
-      // nothing.
-      scan->filter_->kind = query::Node::Kind::kOr;
-    } else {
-      Status s = compile_filter_locked(filter->root(), scan.get(),
-                                       &*scan->filter_);
-      if (!s.is_ok()) {
-        scan->init_error_ = s;
-        return scan;
+
+  // The terms to score, in query order: those above zero rank documents,
+  // those below zero (~) lower their scores. A word that occurs twice
+  // counts twice, as in MySQL and Lucene.
+  struct Scored {
+    std::string term;
+    double weight;
+    uint64_t df;
+    Scan::TermSources sources;
+    bool exact;  // a word itself, which a repeat of it merges into
+  };
+  std::vector<Scored> positive;
+  std::vector<Scored> negative;
+  auto add_scored = [&](Scored s) {
+    std::vector<Scored> &list = s.weight < 0 ? negative : positive;
+    if (s.exact) {
+      for (Scored &e : list) {
+        if (e.exact && e.term == s.term) {
+          e.weight += s.weight;
+          return;
+        }
       }
     }
-  }
-  for (const query::QueryTerm &qt : scan->terms_) {
-    Scan::TermSources sources;
-    uint64_t df = 0;
-    Status s =
-        term_sources_locked(qt.term, /*with_positions=*/false, &sources, &df);
-    if (!s.is_ok()) {
-      scan->init_error_ = s;
-      return scan;
+    list.push_back(std::move(s));
+  };
+
+  // What a document must match for node, and its terms to score, with
+  // weights multiplied by factor. A - part is matched, not scored.
+  Status status;
+  std::function<query::Node(const RankedNode &, double, bool)> visit =
+      [&](const RankedNode &node, double factor, bool scored) -> query::Node {
+    const double weight = factor * node.weight;
+    scored = scored && node.presence != RankedNode::Presence::kExcluded;
+    switch (node.kind) {
+      case RankedNode::Kind::kWord: {
+        const query::RankedWord &word = node.word;
+        // The terms the word stands for, with their similarity to it.
+        std::vector<std::pair<std::string, double>> members;
+        if (word.prefix && !scored) {
+          // A - prefix only matches, and the filter reads every word with
+          // the prefix itself, so it has no limit.
+          query::Node n = term_node(word.term);
+          n.prefix = true;
+          return n;
+        }
+        if (word.prefix) {
+          std::vector<std::string> terms;
+          if (status.is_ok()) status = prefix_terms_locked(word.term, &terms);
+          for (std::string &t : terms) members.emplace_back(std::move(t), 1.0);
+        } else {
+          members.emplace_back(word.term, 1.0);
+          if (word.max_edits > 0 && status.is_ok()) {
+            std::vector<std::pair<std::string, uint32_t>> near;
+            status = fuzzy_terms_locked(word.term, word.max_edits, &near);
+            // As in Lucene's FuzzyQuery: 1 - edits / the shorter length.
+            const size_t length = analysis::count_code_points(word.term);
+            for (auto &[t, edits] : near) {
+              const size_t shorter =
+                  std::min(length, analysis::count_code_points(t));
+              if (edits >= shorter) continue;
+              members.emplace_back(std::move(t),
+                                   1.0 - static_cast<double>(edits) /
+                                             static_cast<double>(shorter));
+            }
+          }
+        }
+        std::vector<query::Node> match;
+        if (scored) {
+          std::vector<Scan::TermSources> sources(members.size());
+          std::vector<uint64_t> dfs(members.size(), 0);
+          uint64_t most = 0;
+          for (size_t i = 0; i < members.size() && status.is_ok(); i++) {
+            status = term_sources_locked(members[i].first, false, &sources[i],
+                                         &dfs[i]);
+            most = std::max(most, dfs[i]);
+          }
+          // The words a fuzzy word finds share its largest document
+          // frequency, as Lucene's fuzzy query blends them, so a rare
+          // misspelling does not score above the word itself. A prefix's
+          // words count as themselves, as in MySQL.
+          const bool fuzzy = word.max_edits > 0;
+          for (size_t i = 0; i < members.size(); i++) {
+            add_scored(Scored{members[i].first, weight * members[i].second,
+                              fuzzy ? most : dfs[i], std::move(sources[i]),
+                              !fuzzy && !word.prefix});
+          }
+        }
+        for (auto &m : members) match.push_back(term_node(std::move(m.first)));
+        return any_of(std::move(match));
+      }
+      case RankedNode::Kind::kPhrase: {
+        if (scored) {
+          for (const query::PhraseTerm &pt : node.phrase) {
+            Scored s{pt.term, weight, 0, {}, true};
+            if (status.is_ok()) {
+              status = term_sources_locked(pt.term, false, &s.sources, &s.df);
+            }
+            add_scored(std::move(s));
+          }
+        }
+        query::Node n;
+        n.kind = query::Node::Kind::kPhrase;
+        n.phrase = node.phrase;
+        n.distance = node.distance;
+        return n;
+      }
+      case RankedNode::Kind::kGroup:
+        break;
     }
-    scan->doc_freq_.push_back(df);
-    if (sources.segments.empty() && sources.memtable == nullptr) continue;
-    scan->sources_.push_back(std::move(sources));
-    scan->scorers_.emplace_back(options_.bm25, scan->stats_, df, qt.count);
+    // A group matches as MySQL's Boolean mode does: all its + parts, none
+    // of its - parts, and one of its other parts if it has no + part. A ~
+    // part does not make a document match.
+    std::vector<query::Node> required;
+    std::vector<query::Node> excluded;
+    std::vector<query::Node> optional;
+    for (const RankedNode &child : node.children) {
+      query::Node m = visit(child, weight, scored);
+      switch (child.presence) {
+        case RankedNode::Presence::kRequired:
+          required.push_back(std::move(m));
+          break;
+        case RankedNode::Presence::kExcluded:
+          excluded.push_back(std::move(m));
+          break;
+        case RankedNode::Presence::kOptional:
+          if (child.weight > 0) optional.push_back(std::move(m));
+      }
+    }
+    std::vector<query::Node> parts = std::move(required);
+    if (parts.empty()) parts.push_back(any_of(std::move(optional)));
+    if (!excluded.empty()) {
+      query::Node n;
+      n.kind = query::Node::Kind::kNot;
+      n.children.push_back(any_of(std::move(excluded)));
+      parts.push_back(std::move(n));
+    }
+    return all_of(std::move(parts));
+  };
+  query::Node match = visit(root, 1.0, true);
+  if (!status.is_ok()) {
+    scan->init_error_ = status;
+    return scan;
+  }
+
+  // The ranked scan finds the documents with a scored word above zero. Only
+  // a query with more than optional words needs its match as a filter.
+  const bool needs_match = std::any_of(
+      root.children.begin(), root.children.end(), [](const RankedNode &c) {
+        return c.presence != RankedNode::Presence::kOptional ||
+               c.kind != RankedNode::Kind::kWord;
+      });
+  for (Scored &s : positive) {
+    scan->terms_.push_back(query::QueryTerm{s.term, s.weight});
+    scan->doc_freq_.push_back(s.df);
+    if (s.sources.segments.empty() && s.sources.memtable == nullptr) continue;
+    scan->scorers_.emplace_back(options_.bm25, scan->stats_, s.df, s.weight);
+    scan->sources_.push_back(std::move(s.sources));
+  }
+  for (Scored &s : negative) {
+    scan->terms_.push_back(query::QueryTerm{s.term, s.weight});
+    scan->doc_freq_.push_back(s.df);
+    if (s.sources.segments.empty() && s.sources.memtable == nullptr) continue;
+    scan->penalty_scorers_.emplace_back(options_.bm25, scan->stats_, s.df,
+                                        s.weight);
+    scan->penalty_sources_.push_back(std::move(s.sources));
+  }
+
+  // The filter, and the query's match, both of which a document must pass.
+  if (filter != nullptr || needs_match) {
+    scan->filter_.emplace();
+    std::vector<query::Node> parts;
+    if (filter != nullptr) {
+      if (filter->empty()) {
+        // No terms left (only stopwords): an OR of nothing, which matches
+        // nothing.
+        scan->filter_->kind = query::Node::Kind::kOr;
+        return scan;
+      }
+      parts.push_back(filter->root());
+    }
+    if (needs_match) parts.push_back(std::move(match));
+    const query::Node all = all_of(std::move(parts));
+    Status s = compile_filter_locked(all, scan.get(), &*scan->filter_);
+    if (!s.is_ok()) scan->init_error_ = s;
   }
   return scan;
 }

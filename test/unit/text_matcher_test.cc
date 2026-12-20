@@ -90,40 +90,22 @@ TEST(TextMatcherTest, SyntaxErrors) {
 }
 
 TEST(QueryValueTest, RoundTrip) {
-  const std::string v = vef::encode_query_value("lazy fox", "fox & !dog");
-  vef::QueryValue parts;
-  ASSERT_TRUE(vef::decode_query_value(v, &parts));
-  EXPECT_EQ(parts.text, "lazy fox");
-  ASSERT_TRUE(parts.filter.has_value());
-  EXPECT_EQ(*parts.filter, "fox & !dog");
-
-  // Text that contains the separator and an empty text.
-  const std::string w = vef::encode_query_value("a:b 12:", "");
-  ASSERT_TRUE(vef::decode_query_value(w, &parts));
-  EXPECT_EQ(parts.text, "a:b 12:");
-  EXPECT_EQ(*parts.filter, "");
-  // The parts are views into the value, which must outlive them.
-  const std::string x = vef::encode_query_value("", "x");
-  ASSERT_TRUE(vef::decode_query_value(x, &parts));
-  EXPECT_EQ(parts.text, "");
-  EXPECT_EQ(*parts.filter, "x");
-}
-
-TEST(QueryValueTest, PlainTextHasNoFilter) {
-  vef::QueryValue parts;
-  ASSERT_TRUE(vef::decode_query_value("lazy fox", &parts));
-  EXPECT_EQ(parts.text, "lazy fox");
-  EXPECT_FALSE(parts.filter.has_value());
-}
-
-TEST(QueryValueTest, MalformedValues) {
-  const std::string marker(vef::kQueryValueMarker);
-  vef::QueryValue parts;
-  for (const std::string &bad :
-       {marker, marker + "x:", marker + ":abc", marker + "9:abc",
-        marker + "12345678901:a"}) {
-    EXPECT_FALSE(vef::decode_query_value(bad, &parts)) << bad.substr(12);
+  for (const char *text : {"+lazy -fox", "a:b 12:", ""}) {
+    const std::string v = vef::encode_query_value(text);
+    const vef::QueryValue parts = vef::decode_query_value(v);
+    EXPECT_EQ(parts.text, text);
+    EXPECT_TRUE(parts.operators);
   }
+}
+
+TEST(QueryValueTest, PlainTextHasNoOperators) {
+  const vef::QueryValue parts = vef::decode_query_value("+lazy -fox");
+  EXPECT_EQ(parts.text, "+lazy -fox");
+  EXPECT_FALSE(parts.operators);
+  // The same text scores differently with operators, so its key differs.
+  EXPECT_NE(vef::scoring_key(parts),
+            vef::scoring_key(vef::decode_query_value(
+                vef::encode_query_value("+lazy -fox"))));
 }
 
 }  // namespace
