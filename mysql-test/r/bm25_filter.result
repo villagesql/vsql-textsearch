@@ -147,7 +147,7 @@ id
 call mtr.add_suppression("Custom index fetch operation: Open cursor at search key :failed: bm25: filter: ");
 SET @q = bm25_query('fox', 'dog &');
 SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
-ERROR HY000: InnoDB: Custom type operation failed. See server error log for details.
+ERROR HY000: Custom index fetch operation: Open cursor at search key :failed: bm25: filter: unexpected end of query
 # The query cannot be a function call: the server does not convert one
 # to the column's type
 SELECT id FROM docs
