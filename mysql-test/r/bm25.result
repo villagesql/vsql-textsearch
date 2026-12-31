@@ -282,22 +282,22 @@ CREATE TABLE tb (id INT PRIMARY KEY, body DOC(3000));
 call mtr.add_suppression("Error parsing custom index options");
 CREATE INDEX i ON tb (body) USING EXTENDED(vsql_textsearch.bm25)
 WITH (analyzer = 'klingon');
-ERROR HY000: InnoDB: Custom type operation failed. See server error log for details.
+ERROR HY000: Error parsing custom index options for index `i`: bm25: option analyzer: unknown analyzer 'klingon'
 CREATE INDEX i ON tb (body) USING EXTENDED(vsql_textsearch.bm25)
 WITH (k1 = 'many');
-ERROR HY000: InnoDB: Custom type operation failed. See server error log for details.
+ERROR HY000: Error parsing custom index options for index `i`: bm25: option k1: 'many' is not a number
 CREATE INDEX i ON tb (body) USING EXTENDED(vsql_textsearch.bm25)
 WITH (b = 2);
-ERROR HY000: InnoDB: Custom type operation failed. See server error log for details.
+ERROR HY000: Error parsing custom index options for index `i`: bm25: k1 must be in [0, 10] and b in [0, 1]
 CREATE INDEX i ON tb (body) USING EXTENDED(vsql_textsearch.bm25)
 WITH (colour = 'red');
-ERROR HY000: InnoDB: Custom type operation failed. See server error log for details.
+ERROR HY000: Error parsing custom index options for index `i`: bm25: unknown option 'colour' (expected analyzer, k1, b, memtable_docs or segments_per_level)
 CREATE INDEX i ON tb (body) USING EXTENDED(vsql_textsearch.bm25)
 WITH (memtable_docs = 0);
-ERROR HY000: InnoDB: Custom type operation failed. See server error log for details.
+ERROR HY000: Error parsing custom index options for index `i`: bm25: option memtable_docs must be a whole number from 1 to 10000000
 CREATE INDEX i ON tb (body) USING EXTENDED(vsql_textsearch.bm25)
 WITH (segments_per_level = 1);
-ERROR HY000: InnoDB: Custom type operation failed. See server error log for details.
+ERROR HY000: Error parsing custom index options for index `i`: bm25: option segments_per_level must be a whole number from 2 to 1000
 DROP TABLE tb;
 DROP TABLE docs;
 UNINSTALL EXTENSION vsql_textsearch;

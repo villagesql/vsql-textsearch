@@ -31,7 +31,8 @@ using index::BlobId;
 using index::Status;
 using vsql::preview_storage::Error;
 
-// Root page contents, after the segment header (integers little-endian):
+// Root page contents, from the root page's data offset (integers
+// little-endian):
 //   u32 length of what follows, then
 //   u32 magic, u8 version, f64 k1, f64 b, u64 memtable docs, u64 segments
 //   per level, u16 + analyzer spec,
@@ -42,8 +43,6 @@ using vsql::preview_storage::Error;
 constexpr uint32_t kRootMagic = 0x32535456;  // "VTS2"
 constexpr uint8_t kRootVersion = 2;
 constexpr uint32_t kBlobMagic = 0x42535456;  // "VTSB"
-constexpr uint32_t kRootOff =
-    Page::HEADER_SIZE + Segment::NUM_SEGMENTS_SIZE + Segment::HEADER_SIZE;
 
 Status storage_error(const char *what) {
   return Status::error(std::string("text index storage: ") + what + ": " +
@@ -70,8 +69,9 @@ uint32_t data_capacity(Space::Ref space) {
   return Page::get_size(space) - Page::HEADER_SIZE - Page::TRAILER_SIZE;
 }
 
-uint32_t root_capacity(Space::Ref space) {
-  return Page::get_size(space) - Page::TRAILER_SIZE - kRootOff;
+// Bytes the root page holds from its data offset.
+uint32_t root_capacity(Space::Ref space, Page::Offset root_off) {
+  return Page::get_size(space) - Page::TRAILER_SIZE - root_off;
 }
 
 // Adds run to sorted, non-adjacent runs.
@@ -231,13 +231,15 @@ Status PageStorage::create(Space::Ref space, Segment::TrxRef trx,
   Root r;
   r.meta = meta;
   const std::string image = encode_root(r);
-  if (image.size() > root_capacity(space)) {
-    return Status::error("page size too small for the index metadata");
-  }
 
   Page::Ref root_ref = Page::INVALID_REF;
-  if (Segment::create(space, 1, trx, root_ref) != Error::SUCCESS) {
+  Segment::RootInfo info;
+  if (Segment::create(space, 1, trx, root_ref, info) != Error::SUCCESS) {
     return storage_error("create segment");
+  }
+  if (image.size() > root_capacity(space, info.data_offset)) {
+    (void)Segment::drop(space, trx, root_ref);
+    return Status::error("page size too small for the index metadata");
   }
   MtrCtx mtr_ctx;
   const MtrCtx::Ref mtr = mtr_ctx.start();
@@ -245,7 +247,7 @@ Status PageStorage::create(Space::Ref space, Segment::TrxRef trx,
   const bool loaded =
       page.load(space, root_ref, Page::Latch::EXCLUSIVE, mtr) == Error::SUCCESS;
   if (loaded) {
-    page.write_string(kRootOff,
+    page.write_string(info.data_offset,
                       reinterpret_cast<const unsigned char *>(image.data()),
                       image.size(), mtr);
   }
@@ -274,9 +276,16 @@ Status PageStorage::open(Space::Ref space, Page::Ref root, IndexMeta *meta) {
       mtr_ctx.commit();
       return storage_error("load root page");
     }
-    const char *p = reinterpret_cast<const char *>(page.get_data()) + kRootOff;
+    Segment::RootInfo info;
+    if (Segment::get_root_info(page, info) != Error::SUCCESS) {
+      mtr_ctx.commit();
+      return storage_error("read root page layout");
+    }
+    root_off_ = info.data_offset;
+    const char *p =
+        reinterpret_cast<const char *>(page.get_data()) + root_off_;
     const uint32_t length = bytes::get_u32(p);
-    if (length > root_capacity(space) - 4) {
+    if (length > root_capacity(space, root_off_) - 4) {
       mtr_ctx.commit();
       return corrupt("bad root length");
     }
@@ -330,12 +339,12 @@ Status PageStorage::open(Space::Ref space, Page::Ref root, IndexMeta *meta) {
 Status PageStorage::write_root(Page *root_page, const Root &root,
                                MtrCtx::Ref mtr) const {
   const std::string image = encode_root(root);
-  if (image.size() > root_capacity(space_)) {
+  if (image.size() > root_capacity(space_, root_off_)) {
     return Status::error(
         "text index storage: the index has too many segments for its root "
         "page");
   }
-  root_page->write_string(kRootOff,
+  root_page->write_string(root_off_,
                           reinterpret_cast<const unsigned char *>(image.data()),
                           image.size(), mtr);
   return Status::ok();
@@ -361,8 +370,8 @@ Status PageStorage::allocate(Page *root_page, Root *root, size_t n,
     pages->push_back(std::move(page));
   }
   if (pages->size() < n) {
-    Segment::Ref seg = Segment::get_header(*root_page, 0);
-    if (seg == nullptr) {
+    Segment::Ref seg = nullptr;
+    if (Segment::get_header(*root_page, 0, seg) != Error::SUCCESS) {
       return Status::error("text index storage: segment header not found");
     }
     while (pages->size() < n) {
@@ -405,7 +414,7 @@ Status PageStorage::create_blob(BlobId *id) {
   }
   const Page::Ref header = pages[0]->get_ref();
   r.blobs.push_back(header);
-  if (encode_root(r).size() > root_capacity(space_)) {
+  if (encode_root(r).size() > root_capacity(space_, root_off_)) {
     mtr_ctx.commit();
     return Status::error(
         "text index storage: the index has too many segments for its root "
@@ -436,7 +445,8 @@ Status PageStorage::drop_blob(BlobId id) {
   for (const Run &run : blob->runs) add_free(&r.free, run);
   // If the free list outgrows the root page, its largest page numbers are
   // forgotten: those pages stay allocated to the segment, unused.
-  while (encode_root(r).size() > root_capacity(space_) && !r.free.empty()) {
+  while (encode_root(r).size() > root_capacity(space_, root_off_) &&
+         !r.free.empty()) {
     r.free.pop_back();
   }
 

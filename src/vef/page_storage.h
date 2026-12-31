@@ -130,6 +130,8 @@ class PageStorage final : public index::Storage {
   Space::Ref space_ = 0;
   Page::Ref root_page_ = Page::INVALID_REF;
   uint32_t capacity_ = 0;  // bytes in a page's DATA area
+  // Where the index's data starts on the root page (Segment::RootInfo).
+  Page::Offset root_off_ = 0;
 
   mutable std::shared_mutex mutex_;
   Root root_;
