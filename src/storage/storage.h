@@ -136,7 +136,7 @@ struct ColumnStore {
 
   void init(Space::Ref space_ref, Page::Ref root_page_ref, uint16_t col_len,
             uint8_t num_segments, uint8_t num_root_pages,
-            std::string_view metadata);
+            std::string_view metadata, Page::Offset base_off);
 
   bool initialized() const { return (m_root_page_ref != Page::INVALID_REF); }
 
@@ -151,9 +151,9 @@ struct ColumnStore {
   // for_update selects the latch mode on the data page: EXCLUSIVE when true
   // (caller intends to modify the record), SHARED otherwise.
   bool fetch(MtrCtx::Ref mctx, Column::Ref col_ref, bool for_update,
-             Column::Data &col_data, Column::Data &rowid_prefix,
-             Segment::TrxRef &trx_ref, Segment::TrxRef &delete_trx_ref,
-             char *error_msg, uint32_t error_msg_len);
+             Column::Data &col_data, Segment::TrxRef &trx_ref,
+             Segment::TrxRef &delete_trx_ref, char *error_msg,
+             uint32_t error_msg_len);
 
   // Overwrites one or more fixed-size chunks of the record's column data,
   // leaving the rest of the record (including trx_ref) untouched.
@@ -253,8 +253,7 @@ struct MultiColumnStore {
 //
 // Copied from vsql-vector's SVECTOR column store. It stores each value as-is
 // in a fixed-size record, the column's length (a DOC(n) value is always
-// n + 2 bytes). It keeps no rowid: the rowid_prefix parameters on
-// insert/select are part of the generic column-store ABI and are ignored here.
+// n + 2 bytes).
 class ColumnStorage {
  public:
    using Ctx = Column::StorageCtx<MultiColumnStore>;
@@ -270,14 +269,13 @@ class ColumnStorage {
                     char *error_msg, uint32_t error_msg_len);
 
    static bool insert(Ctx *storage, MtrCtx::Ref mctx, Segment::TrxRef trx_ref,
-                      Column::Data col_data, Column::Data rowid_prefix,
-                      Column::Ref *col_ref, char *error_msg,
-                      uint32_t error_msg_len);
+                      Column::Data col_data, Column::Ref *col_ref,
+                      char *error_msg, uint32_t error_msg_len);
 
    static bool select(Ctx *storage, MtrCtx::Ref mctx, Column::Ref col_ref,
-                      Column::Data *col_data, Column::Data *rowid_prefix,
-                      Segment::TrxRef *trx_ref, Segment::TrxRef *delete_trx_ref,
-                      char *error_msg, uint32_t error_msg_len);
+                      Column::Data *col_data, Segment::TrxRef *trx_ref,
+                      Segment::TrxRef *delete_trx_ref, char *error_msg,
+                      uint32_t error_msg_len);
 
    static bool mark_delete(Ctx *storage, MtrCtx::Ref mctx,
                            Segment::TrxRef trx_ref, Column::Ref col_ref,
